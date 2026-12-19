@@ -1,0 +1,81 @@
+# Swarm tests
+
+`tests/swarm/run` tests `docker-ingress-routing-daemon` on a Docker swarm. Each node of the swarm is a VM that [RunCVM](https://github.com/newsnowlabs/runcvm) runs on the host. Each node has its own kernel, its own `iptables` and its own `dockerd`.
+
+## Requirements
+
+- KVM (`/dev/kvm`).
+- Docker, with RunCVM installed. RunCVM registers the `runcvm` runtime.
+- Network access to pull the images in `tests/swarm/versions` and to download the Docker static build that `tests/swarm/versions` pins. The tests download nothing after the images are built.
+
+If the host has no KVM or no `runcvm` runtime, the run skips with exit status 77.
+
+## Run the tests
+
+Run the tests from a checkout:
+
+```sh
+tests/swarm/run
+```
+
+The run tests the daemon in the checkout. It copies the daemon into each node when the run starts.
+
+Use options to select the nodes and the network. `tests/swarm/run --help` lists all the options. For example:
+
+```sh
+tests/swarm/run --distro debian:trixie-slim --nodes 3 --mtu 9000 --ingress-mtu 9000
+```
+
+### Load-balancer nodes and application nodes
+
+By default, every node is a load-balancer node and runs a task of the service. Use `--lb-nodes <n>` to make only nodes 1 to `<n>` the load-balancer nodes. The daemon on every node then gets only the ingress addresses of those nodes. A node that runs a task of the service is an application node. Add `--no-app-on-lb` to make only the nodes that are not load-balancer nodes application nodes. For example:
+
+```sh
+tests/swarm/run --nodes 4 --lb-nodes 2 --no-app-on-lb
+```
+
+On a node that is not a load-balancer node, the daemon adds no `ingress_sbox` rules. Docker's ingress mesh on that node still serves requests, but the service sees the node's own ingress address, not the client's address. The run checks this behaviour.
+
+## What a run does
+
+The run builds three images: the node image, the service image and the client image. It keeps each image, tagged with a hash of its inputs, for later runs. Then the run:
+
+1. Starts a Docker network and the node VMs, and forms a swarm.
+2. Creates a global service, published on port 80 through the swarm's ingress. The service runs a task on each application node.
+3. Starts a client container on the nodes' network.
+4. Sends requests from the client through each node, without the daemon. The service sees addresses in the ingress subnet. The requests reach every task.
+5. Starts the daemon on each node with `--preexisting`, and checks the daemon's rules. Only a load-balancer node has `ingress_sbox` rules.
+6. Sends requests through each node. Through a load-balancer node, the service sees the client's own address. Through any other node, the service sees an address in the ingress subnet. The requests reach every task.
+7. Recreates the service's tasks. The daemon configures each new task from its container start event.
+8. Sends a large upload and a large download through each load-balancer node. The server's record and the client's record of each transfer have separate checks.
+9. Runs the daemon with `--uninstall` on each node. The service again sees addresses in the ingress subnet.
+
+## Replies and transfers
+
+Each reply from the service gives the metadata of the task that answers, as `key=value` fields:
+
+- `hostname`, `task` and `node`: the task container's hostname, and the swarm task and node.
+- `remote_addr`: the client address that the task container sees.
+- `node_ingress_ip`, `dird_running` and `node_is_lb`: the node's ingress address, whether the daemon runs on the node, and whether the daemon's `--ingress-gateway-ips` includes the node's ingress address. The harness writes these in the file `/run/dird-test/node` on each node, because the daemon runs outside the task container. The harness reads the daemon's command line from `/proc` each time it writes the file.
+- `dird_lbs`: the load-balancer addresses that the daemon's policy routes in the task container send replies to. The task reads its own policy rules and routes when it replies.
+
+For each reply, the run checks that this metadata agrees with the node's roles and the daemon's state.
+
+The server records each upload and download under an ID from the request, in `/tmp/transfers/` in the task container. The run reads the server's record separately from the client's result. Thus a stalled reply does not hide whether the request arrived.
+
+## Results
+
+The run writes its results to the directory that `--results` gives:
+
+- `run.log`: the log of the run, with the detail of each step.
+- `checks.tsv`: each check, with `PASS` or `FAIL`.
+- `params.tsv`: the parameters of the run, and each node's kernel and `iptables` version.
+- `dump/`: if the run fails, the state of each node and of the client. The run collects this state before it removes anything.
+
+The exit status is 0 if all checks pass, 1 if a check fails, 2 if the harness has an error, and 77 if the run skips.
+
+## Versions and CI
+
+`tests/swarm/versions` pins each component that the tests install: RunCVM, the Docker Engine on the host, the Docker static build in the nodes, and each image by digest. To use a newer version, change its line.
+
+`tests/swarm/matrix` lists the runs that CI makes. CI runs each line in a job of its own. `.github/workflows/ci.yml` describes when CI runs.

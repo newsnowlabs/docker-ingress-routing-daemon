@@ -1,0 +1,158 @@
+# DIRD's CI: runs tests/swarm/run, which tests the daemon on Docker swarms whose nodes are RunCVM
+# VMs, on GitHub's ubuntu-24.04 runners, which provide nested KVM. Each row of tests/swarm/matrix
+# runs in a job of its own, on a fresh runner, with the host Docker and RunCVM that
+# tests/swarm/versions pins.
+#
+# What runs, and when:
+# - Pull requests and pushes to main run the matrix's pr rows, except that changes to Markdown
+#   files alone run nothing.
+# - Draft pull requests run nothing; marking one ready for review runs CI.
+# - Labels on a pull request:
+#   - ci:skip  runs nothing while present; removing it runs CI.
+#   - ci:all   runs every row, pr and nightly; adding it runs CI.
+#   Other labels run nothing.
+# - Nightly, on main: every row.
+# - By hand (workflow_dispatch): every row, or the pr rows only.
+# Drafts and labels act through the jobs' if: conditions, not through event filters, so that a
+# skipped job counts as passing if CI becomes a required status check.
+name: CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
+    paths-ignore: ['**.md']
+  push:
+    branches: [main]
+    paths-ignore: ['**.md']
+  schedule:
+    - cron: '41 3 * * *'
+  workflow_dispatch:
+    inputs:
+      set:
+        description: the matrix rows to run
+        type: choice
+        options: [all, pr]
+        default: all
+
+permissions:
+  contents: read
+
+jobs:
+  rows:
+    # Pull requests: not drafts, nor with ci:skip; for label changes, only adding ci:all or
+    # removing ci:skip.
+    if: >-
+      github.event_name != 'pull_request' || (
+        !github.event.pull_request.draft &&
+        !contains(github.event.pull_request.labels.*.name, 'ci:skip') &&
+        (github.event.action != 'labeled' || github.event.label.name == 'ci:all') &&
+        (github.event.action != 'unlabeled' || github.event.label.name == 'ci:skip')
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      rows: ${{ steps.rows.outputs.rows }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select the matrix rows
+        id: rows
+        env:
+          ALL: >-
+            ${{ github.event_name == 'schedule'
+              || (github.event_name == 'workflow_dispatch' && inputs.set == 'all')
+              || contains(github.event.pull_request.labels.*.name, 'ci:all') }}
+        run: |
+          # Each row is its options for tests/swarm/run.
+          rows=$(awk -v all="$ALL" '
+            /^[ \t]*(#|$)/ { next }
+            $1 == "pr" || ($1 == "nightly" && all == "true") { $1 = ""; sub(/^ +/, ""); print }
+          ' tests/swarm/matrix | jq -R . | jq -cs .)
+          echo "rows=$rows" >>"$GITHUB_OUTPUT"
+          jq . <<<"$rows"
+
+  swarm:
+    needs: rows
+    strategy:
+      fail-fast: false
+      matrix:
+        row: ${{ fromJSON(needs.rows.outputs.rows) }}
+    concurrency:
+      group: ci-swarm-${{ github.ref }}-${{ matrix.row }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    name: swarm (${{ matrix.row }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Docker (pinned)
+        run: sudo .github/install-docker
+
+      - name: Log in to Docker Hub
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          # The base images come from Docker Hub, whose limit for anonymous pulls a runner's
+          # shared address can reach. GitHub gives no secrets to a pull request from a fork, whose
+          # pulls stay anonymous.
+          if [ -z "$DOCKERHUB_USERNAME" ] || [ -z "$DOCKERHUB_TOKEN" ]; then
+            echo "No Docker Hub credentials: pulls are anonymous"
+          elif printenv DOCKERHUB_TOKEN | docker login -u "$DOCKERHUB_USERNAME" --password-stdin docker.io >/dev/null; then
+            echo "Logged in to Docker Hub"
+          else
+            echo '::warning::Docker Hub login failed: pulls are anonymous'
+          fi
+
+      - name: Runner facts
+        run: |
+          uname -a; nproc; free -m; df -h / | tail -1
+          echo "=== CPU virtualisation flags: $(grep -cE '\b(vmx|svm)\b' /proc/cpuinfo || true)"
+          lsmod | grep -E '^(kvm|ip_vs|br_netfilter)' || true
+
+      - name: Open /dev/kvm to the runner user
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
+            sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          # udev applies the rule asynchronously.
+          for _ in $(seq 1 20); do [ -r /dev/kvm ] && [ -w /dev/kvm ] && break; sleep 0.5; done
+          ls -l /dev/kvm
+          [ -r /dev/kvm ] && [ -w /dev/kvm ]
+
+      - name: Install RunCVM (pinned)
+        run: |
+          # The installer comes from RunCVM's repository at the release's tag, so that it matches
+          # the image. The image comes from GitHub's container registry, which has no anonymous
+          # pull limit of the kind Docker Hub applies to a runner's shared address.
+          tag=$(awk '$1 == "runcvm" { print $2; exit }' tests/swarm/versions)
+          curl -fsSL -o "$RUNNER_TEMP/runcvm-install-runtime.sh" \
+            "https://raw.githubusercontent.com/newsnowlabs/runcvm/$tag/runcvm-scripts/runcvm-install-runtime.sh"
+          sudo REPO="ghcr.io/newsnowlabs/runcvm:$tag" sh "$RUNNER_TEMP/runcvm-install-runtime.sh" --pull </dev/null
+          cat /opt/runcvm/VERSION
+          docker run --rm --runtime=runcvm --env=RUNCVM_QEMU_ACCEL=kvm alpine:3.24 \
+            sh -c 'dmesg | grep -iE "hypervisor detected" | head -1; uname -r'
+
+      - name: tests/swarm/run ${{ matrix.row }}
+        env:
+          ROW: ${{ matrix.row }}
+        run: |
+          # ROW holds several options, so it is split into words.
+          # shellcheck disable=SC2086
+          tests/swarm/run $ROW --results "$RUNNER_TEMP/results"
+
+      - name: Name the results
+        if: always()
+        id: name
+        env:
+          ROW: ${{ matrix.row }}
+        run: echo "name=results-$(tr -c 'a-zA-Z0-9.\n-' '_' <<<"$ROW")" >>"$GITHUB_OUTPUT"
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.name.outputs.name }}
+          path: ${{ runner.temp }}/results
+          if-no-files-found: ignore

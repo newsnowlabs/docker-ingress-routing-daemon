@@ -1,0 +1,33 @@
+#!/bin/bash
+# Install, on an Ubuntu CI runner, the Docker Engine release that tests/swarm/versions pins as
+# docker-host, from Docker's apt repository, in place of any Docker already installed. Run as root.
+#
+# The release is an upstream version (e.g. 29.10.2); the package is the newest revision of that
+# version in the repository for the runner's Ubuntu release. containerd.io, buildx and compose
+# are the versions the repository's docker-ce package depends on.
+
+set -e
+
+here=$(cd "$(dirname "$0")" && pwd)
+version=$(awk '$1 == "docker-host" { print $2; exit }' "$here/../tests/swarm/versions")
+[ -n "$version" ] || { echo "install-docker: no docker-host line in tests/swarm/versions" >&2; exit 1; }
+
+. /etc/os-release
+
+apt-get remove -y docker.io docker-ce docker-ce-cli containerd containerd.io runc \
+  moby-engine moby-cli moby-buildx moby-compose moby-containerd moby-runc >/dev/null 2>&1 || true
+
+install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $VERSION_CODENAME stable" \
+  >/etc/apt/sources.list.d/docker.list
+apt-get update -q
+
+# The repository's package versions look like 5:29.10.2-1~ubuntu.24.04~noble.
+package=$(apt-cache madison docker-ce | awk -v v="$version" '$3 ~ "^[0-9]+:" v "-" { print $3; exit }')
+[ -n "$package" ] || { echo "install-docker: Docker $version is not in Docker's apt repository for $VERSION_CODENAME" >&2; exit 1; }
+
+DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades \
+  "docker-ce=$package" "docker-ce-cli=$package" containerd.io
+systemctl enable --now docker
+docker version --format 'Docker: client {{.Client.Version}}, server {{.Server.Version}}'

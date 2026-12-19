@@ -1,0 +1,19 @@
+# Versions of the components the swarm tests install, one component per line:
+# <component> <value>...
+#
+# runcvm         the RunCVM image that CI installs (ghcr.io/newsnowlabs/runcvm:<tag>)
+# docker-host    the Docker Engine release that CI installs on the host, which runs the node VMs
+# docker-static  the Docker Engine static build inside each node VM, and its archive's SHA-256
+# image          an image the tests use, by tag and digest: the node images' distributions, and
+#                the base of the client and service images
+
+runcvm         v2.0.0-pre9
+docker-host    29.10.2
+docker-static  29.10.2 6813af07af22b513006ef8c5a06ce9de8e19342274fdd300999ebd11ef5501d9
+
+image  alpine:3.24          sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+image  debian:trixie-slim   sha256:353279db7fe205451ab3aaf24621c31ce51c344b72fc8a1e9e8003dc03833747
+image  ubuntu:24.04         sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
+image  almalinux:10         sha256:ccf217024b3d5e268cc208d1edb384a1edee6359370cf6ea1ecbc42254e57375
+image  fedora:45            sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
+image  opensuse/leap:16.1   sha256:90af7b645d646c8c48d562039294e7073ffee7597752b5d447505171d7d1a446

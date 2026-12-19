@@ -1,0 +1,17 @@
+#!/bin/sh
+# Send a body of the number of bytes that the query string gives (bytes=<n>). With id=<id>, also
+# record in /tmp/transfers/<id> that the request arrived and, once httpd has taken the whole body
+# from this script, the number of bytes sent. httpd takes the body only as fast as the connection
+# carries it, less what the pipe and the socket buffer hold.
+. /www/lib/meta.sh
+bytes=$(query_param bytes)
+case "$bytes" in ''|*[!0-9]*) bytes=0 ;; esac
+id=$(query_param id)
+if [ -n "$id" ]; then
+  mkdir -p /tmp/transfers
+  echo "started=1 requested=$bytes" >"/tmp/transfers/$id"
+fi
+printf 'Content-Type: application/octet-stream\r\nContent-Length: %s\r\n\r\n' "$bytes"
+head -c "$bytes" /dev/urandom && [ -n "$id" ] &&
+  echo "started=1 requested=$bytes sent=$bytes" >"/tmp/transfers/$id"
+exit 0
