@@ -2,7 +2,7 @@
 
 Tests for the behaviour described in [#43](https://github.com/newsnowlabs/docker-ingress-routing-daemon/issues/43): the TCP MSS advertised by DIRD-configured service containers, and whether full-sized segments survive when PMTU discovery does not.
 
-All scripts require root and are intended for a disposable host or VM.
+The Docker Swarm test requires root on a disposable host or VM. The namespace lab also supports unprivileged Linux users.
 
 ## `lab.sh` / `run-matrix.sh`
 
@@ -28,6 +28,15 @@ The client connects, records its `TCP_MAXSEG` (derived from the MSS advertised i
 ```sh
 sudo tests/mss-mtu/run-matrix.sh [<pre-fix-ref> [<proposal-ref>]]
 ```
+
+On Linux hosts that permit unprivileged user and network namespaces, run either command without sudo:
+
+```sh
+tests/mss-mtu/lab.sh --userns ./docker-ingress-routing-daemon blackhole
+tests/mss-mtu/run-matrix.sh --userns
+```
+
+Both modes require util-linux (unshare and nsenter), iproute2, iptables and Python 3. The lab holds each namespace open with a process and uses a private xtables lock. Each invocation creates its own topology without mounting anything under /run. In a sandbox, the command needs permission to create namespaces and configure networking inside them.
 
 Limitations: the lab does not use IPVS or VXLAN; `lb` performs DNAT and TOS marking in one namespace rather than across the host and `ingress_sbox`; the jumbo-client cases model a silent drop at a 1500-byte hop (veth drops oversized frames without ICMP).
 

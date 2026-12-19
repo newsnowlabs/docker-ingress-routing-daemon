@@ -2,16 +2,21 @@
 # Runs lab.sh across DIRD versions, ingress MTUs and client MTUs, and checks the results.
 # See https://github.com/newsnowlabs/docker-ingress-routing-daemon/issues/43
 #
-# Requires: root, iproute2, iptables, python3, git; run on a disposable host or VM.
+# Requires: root or --userns, iproute2, iptables, python3, git; run on a disposable host or VM.
 #
-# Usage: run-matrix.sh [<base-ref> [<proposal-ref>]]
+# Usage: run-matrix.sh [--userns] [<base-ref> [<proposal-ref>]]
 #
 #   <base-ref>      - DIRD before any fix                     (default: v4.3.0 commit 41af82c)
 #   <proposal-ref>  - DIRD with only the fix proposed in #43  (default: 49a90f9)
 #   The working-tree script is tested as the full fix.
 
-HERE=$(dirname $(realpath $0))
-REPO=$(git -C $HERE rev-parse --show-toplevel)
+LAB_OPTS=()
+if [[ ${1:-} == --userns ]]; then
+  LAB_OPTS+=(--userns)
+  shift
+fi
+HERE=$(dirname "$(realpath "$0")")
+REPO=$(git -C "$HERE" rev-parse --show-toplevel)
 BASE_REF="${1:-41af82c}"
 PROPOSAL_REF="${2:-49a90f9}"
 
@@ -28,7 +33,12 @@ check() {
   local DESC="$1" V="$2" OMTU="$3" CMTU="$4" BH="$5" RULE="$6" EMSS="$7" ERECV="$8" EMARK="${9:-}"
   [ "$BH" = "-" ] && BH=""
   [ "$RULE" = "-" ] && RULE=""
-  local OUT=$(OVERLAY_MTU=$OMTU CLIENT_MTU=$CMTU LBRULE="$RULE" $HERE/lab.sh $TMP/$V $BH 2>&1)
+  local OUT
+  if ! OUT=$(OVERLAY_MTU=$OMTU CLIENT_MTU=$CMTU LBRULE="$RULE" "$HERE/lab.sh" "${LAB_OPTS[@]}" "$TMP/$V" $BH 2>&1); then
+    ((FAIL+=1))
+    printf 'FAIL  %s\n%s\n' "$DESC" "$OUT"
+    return
+  fi
   local RES=$(echo "$OUT" | grep '^RESULT')
   local MSS=$(echo "$RES" | sed -nr 's/.*client_mss=([0-9?]+).*/\1/p')
   local RECV=$(echo "$RES" | sed -nr 's/.*received=([0-9?]+).*/\1/p')
