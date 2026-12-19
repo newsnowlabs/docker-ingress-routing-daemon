@@ -20,15 +20,16 @@ REPO=$(git -C "$HERE" rev-parse --show-toplevel)
 BASE_REF="${1:-41af82c}"
 PROPOSAL_REF="${2:-49a90f9}"
 
-TMP=$(mktemp -d); trap "rm -rf $TMP" EXIT
-git -C $REPO show $BASE_REF:docker-ingress-routing-daemon > $TMP/base
-git -C $REPO show $PROPOSAL_REF:docker-ingress-routing-daemon > $TMP/proposal
-cp $REPO/docker-ingress-routing-daemon $TMP/fixed
+TMP=$(mktemp -d) || exit 1
+trap 'rm -rf -- "$TMP"' EXIT
+git -C "$REPO" show "$BASE_REF:docker-ingress-routing-daemon" > "$TMP/base" || exit 1
+git -C "$REPO" show "$PROPOSAL_REF:docker-ingress-routing-daemon" > "$TMP/proposal" || exit 1
+cp "$REPO/docker-ingress-routing-daemon" "$TMP/fixed" || exit 1
 
 PASS=0 FAIL=0
 
 # check <description> <version> <overlay-mtu> <client-mtu> <blackhole|-> <lbrule|-> <expected client_mss> <expected received> [<expected mark>]
-#   An expected <received> of "?" means no reply reached the client at all (stall in both directions).
+#   An expected <received> of "?" means the client did not receive the server report.
 check() {
   local DESC="$1" V="$2" OMTU="$3" CMTU="$4" BH="$5" RULE="$6" EMSS="$7" ERECV="$8" EMARK="${9:-}"
   [ "$BH" = "-" ] && BH=""
@@ -47,6 +48,10 @@ check() {
   [ "$MSS" = "$EMSS" ] || OK=0
   [ "$RECV" = "$ERECV" ] || OK=0
   [ -n "$EMARK" ] && [ "$MARK" != "$EMARK" ] && OK=0
+  if [[ -n ${EXPECTED_ROUTE_MTU:-} ]] && ! grep -Eq "^default .* mtu $EXPECTED_ROUTE_MTU( |$)" <<< "$OUT"; then
+    echo "Expected MTU $EXPECTED_ROUTE_MTU on the policy route"
+    OK=0
+  fi
   if [ $OK = 1 ]; then ((PASS+=1)); echo "PASS  $DESC"; else ((FAIL+=1)); echo "FAIL  $DESC"; fi
   printf "      version=%-8s ingress_mtu=%-4s client_mtu=%-4s %-9s => %s\n" $V $OMTU $CMTU "${BH:-pmtud-ok}" "${RES#RESULT }"
   echo "$OUT" | grep -E 'Capping' | sed 's/^/      /'
@@ -62,7 +67,7 @@ check "clamping outgoing SYN-ACKs (by service source port) works around it"    b
 
 echo "### Fix as proposed in #43 (tcp_fwmark_accept + SYN MARK)"
 check "proposal, 1450 ingress: MSS derived from ingress route"                 proposal 1450 1500 blackhole - 1398 3000 2
-check "proposal, 1550 ingress, jumbo client: MSS exceeds outside path, both directions stall" proposal 1550 9000 blackhole - 1498 "?"
+check "proposal, 1550 ingress, jumbo client: MSS exceeds outside path, no server report" proposal 1550 9000 blackhole - 1498 "?"
 
 echo "### Full fix (proposal + policy route MTU cap)"
 for O in 1450 1500 1550 8950; do
@@ -70,6 +75,13 @@ for O in 1450 1500 1550 8950; do
     case $O in 1450) E=1398;; *) E=1448;; esac
     check "fixed, ingress $O, client $C, PMTUD black hole"                   fixed $O $C blackhole - $E 3000 2
   done
+done
+
+echo "### Handshake and route metric regressions"
+FORCE_SYNCOOKIES=1 check "accepted socket inherits mark with SYN cookies" fixed 1450 1500 blackhole - 1398 3000 2
+for metric in 1500 "lock 1500"; do
+  DEFAULT_IF_MTU=9000 DEFAULT_ROUTE_MTU="$metric" EXPECTED_ROUTE_MTU=1500 \
+    check "default route mtu $metric caps the jumbo policy route" fixed 8950 9000 blackhole - 1448 3000 2
 done
 
 echo

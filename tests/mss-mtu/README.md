@@ -2,7 +2,7 @@
 
 Tests for the behaviour described in [#43](https://github.com/newsnowlabs/docker-ingress-routing-daemon/issues/43): the TCP MSS advertised by DIRD-configured service containers, and whether full-sized segments survive when PMTU discovery does not.
 
-The Docker Swarm test requires root on a disposable host or VM. The namespace lab also supports unprivileged Linux users.
+The Docker Swarm test requires root on a disposable host or VM. The namespace lab supports root and unprivileged Linux users.
 
 ## `lab.sh` / `run-matrix.sh`
 
@@ -35,6 +35,8 @@ On Linux hosts that permit unprivileged user and network namespaces, run either 
 tests/mss-mtu/lab.sh --userns ./docker-ingress-routing-daemon blackhole
 tests/mss-mtu/run-matrix.sh --userns
 ```
+
+The matrix also forces a SYN-cookie handshake and verifies the accepted socket mark. For a jumbo default interface, it tests both an explicit MTU and a locked MTU on the default route, checking the installed policy route and data transfer.
 
 Both modes require util-linux (unshare and nsenter), iproute2, iptables and Python 3. The lab holds each namespace open with a process and uses a private xtables lock. Each invocation creates its own topology without mounting anything under /run. In a sandbox, the command needs permission to create namespaces and configure networking inside them.
 
