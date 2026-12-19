@@ -31,7 +31,15 @@
 #   LBRULE='...'    - optional extra iptables rule (arguments) to install in lb, e.g. a TCPMSS rule
 #
 # Output lines are prefixed 'RESULT' for machine parsing:
-#   RESULT client_mss=<n> received=<bytes server received> mark=<accepted socket mark> server_mss=<n> reply=<bytes client received>
+#   RESULT client_mss=<n> received=<n> mark=<n> server_mss=<n> reply=<n> server_received=<n>
+#
+#   client_mss      - the client socket's TCP_MAXSEG
+#   received, mark, server_mss - the server's report, as the client received it in the reply: the
+#                     bytes the server received, the accepted socket's mark and its TCP_MAXSEG;
+#                     '?' if the client did not receive the report
+#   reply           - the bytes of the reply that the client received
+#   server_received - the bytes the server received, as the server itself recorded them; 'none'
+#                     if the server accepted no connection. It does not depend on the reply.
 
 set -eo pipefail
 if [[ ${1:-} == --userns ]]; then
@@ -137,10 +145,11 @@ while True:
             if not d: break
             n+=len(d)
     except Exception: pass
+    with open(sys.argv[2], "w") as f: f.write("%d\n" % n)
     try: c.sendall(b"y"*4000 + b"received=%d mark=%d server_mss=%d" % (n, mark, c.getsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG)))
     except Exception: pass
     c.close()
-' "$lab_tmp/listening" &
+'  "$lab_tmp/listening" "$lab_tmp/server_received" &
 wait_ready "$lab_tmp/listening" "$!"
 
 in_ns client python3 -c '
@@ -156,8 +165,16 @@ try:
         buf+=d
 except Exception: pass
 info=buf[4000:].decode() or "received=? mark=? server_mss=?"
-print("RESULT client_mss=%d %s reply=%d" % (mss, info, len(buf)))
-'
+print("client_mss=%d %s reply=%d" % (mss, info, len(buf)))
+' >"$lab_tmp/client_result"
+# The server records the bytes it received before it replies, so that a stalled reply cannot hide
+# them. It stops reading after 5 seconds without data, so its record can follow the client's exit.
+server_received=none
+for ((i=0; i<100; i++)); do
+  [[ -s $lab_tmp/server_received ]] && { server_received=$(cat "$lab_tmp/server_received"); break; }
+  sleep 0.1
+done
+echo "RESULT $(cat "$lab_tmp/client_result") server_received=$server_received"
 echo "  srv route exceptions: $(in_ns srv ip route show cache | tr '\n' ' ')"
 if [[ ${FORCE_SYNCOOKIES:-0} == 1 ]]; then
   in_ns srv nstat -az TcpExtSyncookiesRecv | awk '$1 == "TcpExtSyncookiesRecv" && $2 > 0 { accepted=1 } END { exit !accepted }' || {
