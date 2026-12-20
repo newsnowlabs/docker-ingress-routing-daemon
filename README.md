@@ -156,15 +156,13 @@ If you add load-balancer nodes to your swarm - or want to start using existing n
 
 ## Testing modifications to DIRD
 
-The docker-ingress-routing-daemon can be tested on a single-node or multi-node docker swarm.
-
-An automated test is included in the [RunCVM](https://github.com/newsnowlabs/runcvm) repo. Run it with:
+The tests in `tests/swarm` run the daemon on a single-node or multi-node Docker swarm. Each node is a VM that [RunCVM](https://github.com/newsnowlabs/runcvm) runs on the host. The host must have KVM and RunCVM. To run the tests, run this command in a checkout:
 
 ```sh
-git clone https://github.com/newsnowlabs/runcvm.git && \
-cd runcvm/tests/00-http-docker-swarm && \
-NODES=3 DIRD=1 ./test
+tests/swarm/run
 ```
+
+[`tests/swarm/README.md`](tests/swarm/README.md) describes the tests, their options and their results.
 
 ## Production testing
 

@@ -1,0 +1,36 @@
+#!/bin/sh
+# Install, in a node image, the packages that dockerd and the daemon need, with the distribution's
+# own package manager. dockerd itself comes from Docker's static build.
+#
+# Commands needed: bash, iptables and ip6tables (with the ipvs, TOS, CONNMARK, CT, multiport and
+# comment extensions), ip, nsenter, sysctl, modprobe, which.
+
+set -e
+
+. /etc/os-release
+
+case " $ID $ID_LIKE " in
+  *" alpine "*)
+    apk add --no-cache bash ca-certificates iproute2 iptables ip6tables kmod procps \
+      util-linux-misc
+    ;;
+  *" debian "*|*" ubuntu "*)
+    apt-get update
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      bash ca-certificates iproute2 iptables kmod procps util-linux
+    rm -rf /var/lib/apt/lists/*
+    ;;
+  *" rhel "*|*" fedora "*|*" centos "*)
+    dnf install -y bash ca-certificates iproute iptables-nft kmod procps-ng util-linux which
+    dnf clean all
+    ;;
+  *" suse "*|*" opensuse "*)
+    zypper --non-interactive install --no-recommends \
+      bash ca-certificates iproute2 iptables kmod procps util-linux which
+    zypper clean --all
+    ;;
+  *)
+    echo "install-packages: unsupported distribution: ID=$ID ID_LIKE=$ID_LIKE" >&2
+    exit 1
+    ;;
+esac
