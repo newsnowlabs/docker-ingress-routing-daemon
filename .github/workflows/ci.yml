@@ -12,7 +12,9 @@
 #   - ci:all   runs every row, pr and nightly; adding it runs CI.
 #   Other labels run nothing.
 # - Nightly, on main: every row.
-# - By hand (workflow_dispatch): every row, or the pr rows only.
+# - By hand (workflow_dispatch): every row, or the pr rows only. The daemon_ref input tests the
+#   daemon of another branch, tag or commit with this run's tests; for example, daemon_ref main
+#   shows which checks a pull request's change to the daemon makes pass.
 # Drafts and labels act through the jobs' if: conditions, not through event filters, so that a
 # skipped job counts as passing if CI becomes a required status check.
 name: CI
@@ -33,6 +35,11 @@ on:
         type: choice
         options: [all, pr]
         default: all
+      daemon_ref:
+        description: test the daemon of this branch, tag or commit (default the run's own)
+        type: string
+        default: ''
+
 
 permissions:
   contents: read
@@ -77,7 +84,7 @@ jobs:
       matrix:
         row: ${{ fromJSON(needs.rows.outputs.rows) }}
     concurrency:
-      group: ci-swarm-${{ github.ref }}-${{ matrix.row }}
+      group: ci-swarm-${{ github.ref }}-${{ inputs.daemon_ref }}-${{ matrix.row }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     name: swarm (${{ matrix.row }})
     runs-on: ubuntu-24.04
@@ -134,13 +141,25 @@ jobs:
           docker run --rm --runtime=runcvm --env=RUNCVM_QEMU_ACCEL=kvm alpine:3.24 \
             sh -c 'dmesg | grep -iE "hypervisor detected" | head -1; uname -r'
 
+      - name: Fetch the daemon of ${{ inputs.daemon_ref }}
+        if: inputs.daemon_ref != ''
+        env:
+          DAEMON_REF: ${{ inputs.daemon_ref }}
+        run: |
+          git fetch --depth=1 origin "$DAEMON_REF"
+          git show FETCH_HEAD:docker-ingress-routing-daemon >"$RUNNER_TEMP/docker-ingress-routing-daemon"
+          echo "Testing the daemon of $DAEMON_REF, commit $(git rev-parse FETCH_HEAD)"
+
       - name: tests/swarm/run ${{ matrix.row }}
         env:
           ROW: ${{ matrix.row }}
+          DAEMON_REF: ${{ inputs.daemon_ref }}
         run: |
+          daemon=()
+          [ -z "$DAEMON_REF" ] || daemon=(--daemon "$RUNNER_TEMP/docker-ingress-routing-daemon")
           # ROW holds several options, so it is split into words.
           # shellcheck disable=SC2086
-          tests/swarm/run $ROW --results "$RUNNER_TEMP/results"
+          tests/swarm/run $ROW "${daemon[@]}" --results "$RUNNER_TEMP/results"
 
       - name: Name the results
         if: always()

@@ -1,7 +1,7 @@
 #!/bin/bash
 # The entrypoint of a swarm node VM: load the kernel modules that Docker Swarm's ingress and the
-# daemon use, then run dockerd, restarting it if it exits. tests/swarm/run does everything else
-# through docker exec.
+# daemon use, select the iptables back end, then run dockerd, restarting it if it exits.
+# tests/swarm/run does everything else through docker exec.
 #
 # dockerd's MTU is the MTU of the VM's interface, so that the containers dockerd creates match the
 # network the node is on.
@@ -17,6 +17,18 @@ done
 # (ENODEV), so /run must be a tmpfs, as it is on a host that boots normally.
 mountpoint -q /run || mount -t tmpfs -o mode=755,nosuid,nodev tmpfs /run || {
   log "mounting a tmpfs on /run failed"; exit 1; }
+
+# DIRD_TEST_IPTABLES=legacy selects the legacy iptables back end, through the alternatives
+# system, before dockerd starts, so that dockerd and the daemon both use it. It needs the
+# distribution's iptables-legacy commands and a kernel with the legacy iptables modules.
+if [ "${DIRD_TEST_IPTABLES:-}" = legacy ]; then
+  for module in ip_tables iptable_filter iptable_nat iptable_mangle iptable_raw; do
+    modprobe "$module" 2>/dev/null || log "modprobe $module failed (it may be built in)"
+  done
+  update-alternatives --set iptables /usr/sbin/iptables-legacy &&
+    update-alternatives --set ip6tables /usr/sbin/ip6tables-legacy ||
+    log "selecting iptables-legacy failed"
+fi
 
 mtu=$(cat /sys/class/net/eth0/mtu)
 
