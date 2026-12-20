@@ -168,7 +168,7 @@ reap_stale() {
   return 0
 }
 
-# Write the results summary, and on failure call the harness's failure_dump hook before the
+# Log the results summary, and on failure call the harness's failure_dump hook before the
 # objects that explain the failure are removed.
 on_exit() {
   local rc=$?

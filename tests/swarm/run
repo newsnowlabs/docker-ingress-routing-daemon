@@ -8,8 +8,8 @@
 #                         (default alpine:3.24)
 #   --kernel <dist>[/<v>] the kernel RunCVM boots the nodes with (RUNCVM_KERNEL); by default,
 #                         RunCVM's kernel for the distribution
-#   --nodes <n>           the number of nodes, each a manager or worker and a load balancer
-#                         (default 3)
+#   --nodes <n>           the number of nodes: node 1 is the swarm's manager, and the others
+#                         are workers (default 3)
 #   --mtu <n>             the MTU of the network the nodes and the client are on (default 1500)
 #   --ingress-mtu <n>     recreate the swarm's ingress network with this
 #                         com.docker.network.driver.mtu option (default: Docker's own ingress)
@@ -32,7 +32,7 @@
 #   --requests <n>        requests through each node in each check (default 12)
 #   --results <dir>       where to write the run's log, checks and failure dump
 #                         (default ${TMPDIR:-/tmp}/dird-tests/<run id>)
-#   --keep                keep the run's containers and network at exit, for debugging
+#   --keep                keep the run's Docker objects at exit, for debugging
 #   --cleanup <run id>    remove the objects that a run kept, then exit
 #   --verbose             show each step's detail on the terminal, not only in the log
 #
@@ -40,8 +40,9 @@
 # starts a network and the node VMs, forms the swarm, and then, on the same swarm:
 #   1. without the daemon: the service sees ingress-network addresses (masquerading);
 #   2. starts the daemon on every node with --preexisting, and checks its rules;
-#   3. checks that the service sees the client's own address, through every node, and that the
-#      requests reach every task; checks the MSS that the service's SYN-ACK advertises;
+#   3. checks that the service sees the client's own address through each load-balancer node,
+#      and each node's own ingress address through any other node, and that the requests reach
+#      every task; checks the MSS that the service's SYN-ACK advertises;
 #   4. recreates the service's tasks, and checks again (the daemon's container start events);
 #   5. checks large uploads and downloads through every load-balancer node;
 #   6. runs the daemon with --uninstall, and checks that masquerading resumes.
