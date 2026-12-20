@@ -7,7 +7,8 @@
 #  client  203.0.113.10                       MTU $CLIENT_MTU (default 1500)
 #     |
 #  lb      203.0.113.1 | 10.0.0.2 (ingress)   ingress_sbox analogue: DNAT without SNAT,
-#     |                                       sets TOS 2 (DIRD step 1) towards the ingress subnet
+#     |                                       sets TOS 2 towards the ingress subnet, as the daemon
+#     |                                       does on a load-balancer node
 #  srv     eth0 10.0.0.5  (ingress)           MTU $OVERLAY_MTU (default 1450)
 #          eth1 172.18.0.3 (default route)    MTU 1500 (docker_gwbridge analogue)
 #     |

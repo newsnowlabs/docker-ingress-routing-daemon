@@ -4,9 +4,9 @@
 #
 # Requires: root or --userns, iproute2, iptables, python3, git; run on a disposable host or VM.
 #
-# Usage: run-matrix.sh [--userns] [<base-ref> [<proposal-ref>]]
+# Usage: run-matrix.sh [--userns] [<pre-fix-ref> [<proposal-ref>]]
 #
-#   <base-ref>      - DIRD before any fix                     (default: v4.3.0 commit 41af82c)
+#   <pre-fix-ref>   - DIRD before any fix                     (default: v4.3.0 commit 41af82c)
 #   <proposal-ref>  - DIRD with only the fix proposed in #43  (default: 49a90f9)
 #   The working-tree script is tested as the full fix.
 
@@ -63,7 +63,7 @@ check() {
   [ "$SRECV" = "$ERECV" ] || { echo "Expected the server to receive $ERECV bytes, got ${SRECV:-nothing}"; OK=0; }
   [ "$GOT_REPLY" = "$EREPLY" ] || { echo "Expected reply: $EREPLY, got $GOT_REPLY"; OK=0; }
   [ -n "$EMARK" ] && [ "$MARK" != "$EMARK" ] && { echo "Expected mark $EMARK, got ${MARK:-nothing}"; OK=0; }
-  if [[ -n ${EXPECTED_ROUTE_MTU:-} ]] && ! grep -Eq "^default .* mtu $EXPECTED_ROUTE_MTU( |$)" <<< "$OUT"; then
+  if [[ -n ${EXPECTED_ROUTE_MTU:-} ]] && ! grep -Eq "^default .* mtu (lock )?$EXPECTED_ROUTE_MTU( |$)" <<< "$OUT"; then
     echo "Expected MTU $EXPECTED_ROUTE_MTU on the policy route"
     OK=0
   fi
