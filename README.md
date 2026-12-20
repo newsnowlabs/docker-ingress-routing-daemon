@@ -170,7 +170,7 @@ The docker-ingress-routing-daemon is used in production on the website https://w
 
 We run the daemon on all 10 nodes of our swarm, of which currently only two serve as load balancers for incoming web traffic. The two load-balancer nodes direct traffic to service containers running on the remaining nodes.
 
-Using the daemon, we have been able to avoid significant changes to our tech stack, which runs native IPVS load-balancing, or to our application's internals (which rely upon identifying the requesting client's IP address for geolocation and security purposes).
+Using the daemon, we have been able to avoid significant changes to our tech stack, which used to run native IPVS load-balancing, or to our application's internals (which relied upon identifying the requesting client's IP address for geolocation and security purposes).
 
 ## Limitations
 
