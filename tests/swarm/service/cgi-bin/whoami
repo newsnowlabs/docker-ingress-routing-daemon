@@ -1,0 +1,6 @@
+#!/bin/sh
+# Report, in one line of key=value fields, the task's metadata (see /www/lib/meta.sh) and the
+# client address that the container sees.
+. /www/lib/meta.sh
+printf 'Content-Type: text/plain\r\n\r\n'
+echo "$(meta) remote_addr=$REMOTE_ADDR"

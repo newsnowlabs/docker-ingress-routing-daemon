@@ -1,0 +1,31 @@
+#!/bin/bash
+# The entrypoint of a swarm node VM: load the kernel modules that Docker Swarm's ingress and the
+# daemon use, then run dockerd, restarting it if it exits. tests/swarm/run does everything else
+# through docker exec.
+#
+# dockerd's MTU is the MTU of the VM's interface, so that the containers dockerd creates match the
+# network the node is on.
+
+log() { echo "node-init: $*"; }
+
+for module in ip_vs ip_vs_rr xt_ipvs br_netfilter overlay; do
+  modprobe "$module" 2>/dev/null || log "modprobe $module failed (it may be built in)"
+done
+
+# /run holds the state of dockerd and containerd, including databases that containerd maps into
+# memory. On the VM's virtiofs root, with RunCVM's virtiofsd cache off, such a mapping fails
+# (ENODEV), so /run must be a tmpfs, as it is on a host that boots normally.
+mountpoint -q /run || mount -t tmpfs -o mode=755,nosuid,nodev tmpfs /run || {
+  log "mounting a tmpfs on /run failed"; exit 1; }
+
+mtu=$(cat /sys/class/net/eth0/mtu)
+
+log "kernel $(uname -r); $(iptables -V); interface eth0 MTU $mtu"
+
+mkdir -p /var/log
+while :; do
+  log "starting dockerd --mtu=$mtu"
+  dockerd --mtu="$mtu" >>/var/log/dockerd.log 2>&1
+  log "dockerd exited with status $?; restarting it in 1s"
+  sleep 1
+done

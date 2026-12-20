@@ -1,0 +1,707 @@
+#!/bin/bash
+#
+# Test docker-ingress-routing-daemon on a Docker swarm whose nodes are RunCVM VMs on this host.
+#
+# Usage: tests/swarm/run [options]
+#
+#   --distro <image>      the nodes' distribution, as an image named in tests/swarm/versions
+#                         (default alpine:3.24)
+#   --kernel <dist>[/<v>] the kernel RunCVM boots the nodes with (RUNCVM_KERNEL); by default,
+#                         RunCVM's kernel for the distribution
+#   --nodes <n>           the number of nodes, each a manager or worker and a load balancer
+#                         (default 3)
+#   --mtu <n>             the MTU of the network the nodes and the client are on (default 1500)
+#   --ingress-mtu <n>     recreate the swarm's ingress network with this
+#                         com.docker.network.driver.mtu option (default: Docker's own ingress)
+#   --client-mtu <n>      the client's own interface MTU (default: the network's)
+#   --blackhole           the client drops ICMP "fragmentation needed" messages, so that path MTU
+#                         discovery fails, as it does behind some firewalls
+#   --daemon <path>       the daemon to test (default: docker-ingress-routing-daemon in this
+#                         checkout)
+#   --lb-nodes <n>        nodes 1 to n are the load balancers: the daemon on every node gets
+#                         only their ingress addresses (default: every node)
+#   --no-app-on-lb        run the service's tasks only on the nodes that are not load balancers
+#   --requests <n>        requests through each node in each check (default 12)
+#   --results <dir>       where to write the run's log, checks and failure dump
+#                         (default ${TMPDIR:-/tmp}/dird-tests/<run id>)
+#   --keep                keep the run's containers and network at exit, for debugging
+#   --cleanup <run id>    remove the objects that a run kept, then exit
+#   --verbose             show each step's detail on the terminal, not only in the log
+#
+# The run builds its node, service and client images (each cached by the hash of its inputs),
+# starts a network and the node VMs, forms the swarm, and then, on the same swarm:
+#   1. without the daemon: the service sees ingress-network addresses (masquerading);
+#   2. starts the daemon on every node with --preexisting, and checks its rules;
+#   3. checks that the service sees the client's own address, through every node, and that the
+#      requests reach every task;
+#   4. recreates the service's tasks, and checks again (the daemon's container start events);
+#   5. checks large uploads and downloads through every load-balancer node;
+#   6. runs the daemon with --uninstall, and checks that masquerading resumes.
+#
+# Exit status: 0 if every check passed; 1 if any failed; 2 on an error in the harness itself;
+# 77 if this host cannot run the test (no KVM or no RunCVM runtime).
+#
+# Requirements: Docker with the runcvm runtime registered, and /dev/kvm.
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+REPO=$(cd "$HERE/../.." && pwd)
+
+DISTRO=alpine:3.24
+KERNEL=
+NODES=3
+MTU=1500
+INGRESS_MTU=
+CLIENT_MTU=
+BLACKHOLE=0
+DAEMON=
+LB_NODES=
+APP_ON_LB=1
+REQUESTS=12
+RUNTIME=${RUNTIME:-runcvm}
+NODE_MEMORY=${NODE_MEMORY:-1g}
+NODE_DISK=${NODE_DISK:-2G}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --distro) DISTRO="$2"; shift 2 ;;
+    --kernel) KERNEL="$2"; shift 2 ;;
+    --nodes) NODES="$2"; shift 2 ;;
+    --mtu) MTU="$2"; shift 2 ;;
+    --ingress-mtu) INGRESS_MTU="$2"; shift 2 ;;
+    --client-mtu) CLIENT_MTU="$2"; shift 2 ;;
+    --blackhole) BLACKHOLE=1; shift ;;
+    --daemon) DAEMON="$2"; shift 2 ;;
+    --lb-nodes) LB_NODES="$2"; shift 2 ;;
+    --no-app-on-lb) APP_ON_LB=0; shift ;;
+    --requests) REQUESTS="$2"; shift 2 ;;
+    --results) RESULTS="$2"; shift 2 ;;
+    --keep) KEEP=1; shift ;;
+    --cleanup) CLEANUP_RUN="$2"; shift 2 ;;
+    --verbose) VERBOSE=1; shift ;;
+    -h|--help) sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "Unknown option: $1 (see --help)" >&2; exit 2 ;;
+  esac
+done
+
+if [ -n "$CLEANUP_RUN" ]; then
+  RUN_ID="$CLEANUP_RUN" RESULTS="${TMPDIR:-/tmp}/dird-tests/cleanup-$$"
+  . "$HERE/lib.sh"
+  trap - EXIT
+  cleanup
+  rm -rf "$RESULTS"
+  exit 0
+fi
+
+DAEMON=${DAEMON:-$REPO/docker-ingress-routing-daemon}
+
+. "$HERE/lib.sh"
+
+[ -f "$DAEMON" ] || die "no daemon at $DAEMON"
+
+# The roles of the nodes. Nodes 1 to LB_NODES are load balancers. An application node runs a task
+# of the service: every node that is not a load balancer and, unless --no-app-on-lb, every
+# load balancer too.
+LB_NODES=${LB_NODES:-$NODES}
+[ "$LB_NODES" -ge 1 ] && [ "$LB_NODES" -le "$NODES" ] || die "--lb-nodes must be from 1 to $NODES"
+[ "$APP_ON_LB" = 1 ] || [ "$LB_NODES" -lt "$NODES" ] ||
+  die "--no-app-on-lb needs a node that is not a load balancer"
+declare -A IS_LB IS_APP
+LB_LIST='' OTHER_LIST='' APP_COUNT=0
+for i in $(seq 1 "$NODES"); do
+  if [ "$i" -le "$LB_NODES" ]; then IS_LB[$i]=1; LB_LIST+=" $i"; else IS_LB[$i]=0; OTHER_LIST+=" $i"; fi
+  if [ "${IS_LB[$i]}" = 0 ] || [ "$APP_ON_LB" = 1 ]; then IS_APP[$i]=1; APP_COUNT=$((APP_COUNT + 1)); else IS_APP[$i]=0; fi
+done
+ALL_LIST=$(seq -s ' ' 1 "$NODES")
+
+# ---------------------------------------------------------------------------------------------
+# Versions and images
+
+# Print the values of a component's line in tests/swarm/versions.
+version_of() {
+  awk -v c="$1" '$1 == c { $1 = ""; sub(/^ +/, ""); print; exit }' "$HERE/versions"
+}
+
+# Print an image's reference, by tag and digest, from tests/swarm/versions.
+image_ref() {
+  local digest
+  digest=$(awk -v i="$1" '$1 == "image" && $2 == i { print $3; exit }' "$HERE/versions")
+  [ -n "$digest" ] || die "image $1 is not in tests/swarm/versions"
+  echo "$1@$digest"
+}
+
+# Print a hash of a directory's files and of the extra text given, for an image tag.
+inputs_hash() {
+  local dir="$1"; shift
+  { (cd "$dir" && find . -type f -print0 | sort -z | xargs -0 sha256sum); echo "$*"; } |
+    sha256sum | cut -c1-12
+}
+
+# build_image NAME DIR BUILD_ARG...: build DIR's image as NAME:<hash of its inputs>, unless an
+# image of that tag exists, and print its tag. Cached images carry the label dird-test.cache and
+# not this run's label, so that later runs reuse them.
+build_image() {
+  local name="$1" dir="$2"; shift 2
+  local tag args=() arg
+  tag="$name:$(inputs_hash "$dir" "$@")"
+  for arg in "$@"; do args+=(--build-arg "$arg"); done
+  if ! docker image inspect "$tag" >/dev/null 2>&1; then
+    log "Building $tag ..."
+    DOCKER_TIMEOUT=1200 run_docker build -q --label "$LABEL.cache=1" "${args[@]}" -t "$tag" "$dir" \
+      >>"$LOG" 2>&1 || { tail -n 30 "$LOG" >&2; die "building $tag failed"; }
+  fi
+  echo "$tag"
+}
+
+# ---------------------------------------------------------------------------------------------
+# Nodes
+
+NET=$(unique net)
+CLIENT=$(unique client)
+NODE=()
+for i in $(seq 1 "$NODES"); do NODE[$i]=$(unique "node$i"); done
+
+# nexec I COMMAND...: run COMMAND in node I.
+nexec() {
+  local i="$1"; shift
+  run_docker exec "${NODE[$i]}" "$@"
+}
+
+# The manager, on which the harness runs swarm-wide commands.
+mexec() {
+  nexec 1 "$@"
+}
+
+net_ip() {
+  docker inspect --format "{{(index .NetworkSettings.Networks \"$NET\").IPAddress}}" "$1"
+}
+
+# Fail at once, with each stopped node's last log lines, if any node has stopped.
+check_nodes_running() {
+  local i stopped=0
+  for i in $(seq 1 "$NODES"); do
+    if [ "$(docker inspect --format '{{.State.Running}}' "${NODE[$i]}" 2>/dev/null)" != "true" ]; then
+      docker logs -n 40 "${NODE[$i]}" 2>&1 | log_excerpt "Node $i has stopped; its last log lines:" 40
+      stopped=1
+    fi
+  done
+  [ $stopped -eq 0 ] || die "a node has stopped"
+}
+
+# ---------------------------------------------------------------------------------------------
+# Requests
+
+# Print whether an IPv4 address is in an IPv4 CIDR subnet: yes or no.
+in_subnet() {
+  local ip="$1" net="${2%/*}" bits="${2#*/}" a b c d n m
+  IFS=. read -r a b c d <<<"$ip"; n=$(( (a << 24) | (b << 16) | (c << 8) | d ))
+  IFS=. read -r a b c d <<<"$net"; m=$(( (a << 24) | (b << 16) | (c << 8) | d ))
+  local mask=$(( bits == 0 ? 0 : (0xffffffff << (32 - bits)) & 0xffffffff ))
+  [ $(( n & mask )) -eq $(( m & mask )) ] && echo yes || echo no
+}
+
+# field KEY LINE: print the value of the field KEY=<value> in LINE.
+field() {
+  awk -v k="$1=" '{ for (i = 1; i <= NF; i++) if (index($i, k) == 1) { print substr($i, length(k) + 1); exit } }' \
+    <<<"$2"
+}
+
+# requests I: send REQUESTS requests to node I's address, through the swarm's ingress, and print
+# one line per request: the key=value fields of the answering task's reply (see
+# tests/swarm/service/lib/meta.sh), or "error <curl exit status>".
+requests() {
+  local i="$1" ip n out rc
+  ip=${NODE_IP[$i]}
+  for n in $(seq 1 "$REQUESTS"); do
+    rc=0
+    out=$(run_docker exec "$CLIENT" curl -fsS --max-time 10 "http://$ip/cgi-bin/whoami" 2>&1) || rc=$?
+    if [ $rc -eq 0 ]; then
+      echo "${out//::ffff:/}"
+    else
+      echo "error $rc"
+    fi
+  done
+}
+
+# The daemon's state, for the checks of each reply's metadata: "none" before the daemon first
+# starts, "running" while it runs, and "stopped" after it stops.
+DAEMON_STATE=none
+
+# check_meta LINE: print a reason if a reply's metadata does not match the roles of the node that
+# answered and the daemon's state.
+check_meta() {
+  local line="$1" node j lbs want
+  node=$(field node "$line"); j=${node#node}
+  [ -n "${IS_APP[$j]}" ] || { echo "the answering task's node is '$node'"; return; }
+  [ "${IS_APP[$j]}" = 1 ] || echo "node $j answered, but should run no task"
+  [ "$(field node_ingress_ip "$line")" = "${SBOX_IP[$j]}" ] ||
+    echo "node $j: node_ingress_ip $(field node_ingress_ip "$line"), but its ingress address is ${SBOX_IP[$j]}"
+  case "$DAEMON_STATE" in
+    none)
+      [ "$(field dird_running "$line")" = 0 ] || echo "node $j: dird_running is not 0"
+      [ "$(field dird_lbs "$line")" = none ] || echo "node $j: dird_lbs $(field dird_lbs "$line"), expected none"
+      ;;
+    running)
+      [ "$(field dird_running "$line")" = 1 ] || echo "node $j: dird_running is not 1"
+      [ "$(field node_is_lb "$line")" = "${IS_LB[$j]}" ] ||
+        echo "node $j: node_is_lb $(field node_is_lb "$line"), expected ${IS_LB[$j]}"
+      lbs=$(field dird_lbs "$line" | tr ',' '\n' | sort | paste -sd,)
+      want=$(tr ',' '\n' <<<"$LB_IPS" | sort | paste -sd,)
+      [ "$lbs" = "$want" ] || echo "node $j: dird_lbs $lbs, expected $want"
+      ;;
+    stopped)
+      [ "$(field dird_running "$line")" = 0 ] || echo "node $j: dird_running is not 0"
+      ;;
+  esac
+}
+
+# check_addresses LABEL MODE NODE...: through each node given, check the client address the
+# service sees.
+# MODE client: every request's remote_addr is the client's own address.
+# MODE ingress: every request's remote_addr is in the ingress subnet (Docker's masquerading).
+# MODE entry: every request's remote_addr is the ingress address of the node it went through,
+# which masquerades it.
+# Also check that, with more than one application node, each node's requests reach every task.
+check_addresses() {
+  local label="$1" mode="$2" i lines addrs bad hosts
+  shift 2
+  for i in "$@"; do
+    lines=$(requests "$i")
+    printf '%s\n' "$lines" | sed "s/^/through node$i: /" >>"$LOG"
+    if grep -q '^error' <<<"$lines"; then
+      record FAIL "$label: requests through node $i succeed"
+      printf '%s\n' "$lines" | log_excerpt "  replies:" 40
+      continue
+    fi
+    bad=$(while read -r line; do
+      reason=$(check_meta "$line")
+      [ -z "$reason" ] || printf '%s\n    reply: %s\n' "$reason" "$line"
+    done <<<"$lines")
+    check_eq "$label: through node $i, each reply's metadata matches its node's roles and the daemon's state" \
+      "" "$bad"
+    addrs=$(while read -r line; do field remote_addr "$line"; done <<<"$lines" | sort -u | tr '\n' ' ' |
+      sed 's/ $//')
+    case "$mode" in
+      client)
+        check_eq "$label: through node $i, the service sees the client's address $CLIENT_IP" \
+          "$CLIENT_IP" "$addrs" dump_node_rules_$i
+        ;;
+      entry)
+        check_eq "$label: through node $i, the service sees node $i's own ingress address ${SBOX_IP[$i]}" \
+          "${SBOX_IP[$i]}" "$addrs" dump_node_rules_$i
+        ;;
+      ingress)
+        bad=$(for a in $addrs; do [ "$(in_subnet "$a" "$INGRESS_SUBNET")" = yes ] || echo "$a"; done)
+        check_eq "$label: through node $i, the service sees addresses in the ingress subnet $INGRESS_SUBNET" \
+          "" "$bad"
+        ;;
+    esac
+    if [ "$APP_COUNT" -gt 1 ]; then
+      hosts=$(while read -r line; do field hostname "$line"; done <<<"$lines" | sort -u | wc -l)
+      check_eq "$label: requests through node $i reach all $APP_COUNT tasks" "$APP_COUNT" "$hosts"
+    fi
+  done
+}
+
+# transfer_record ID: print the record that a task of the service keeps of transfer ID, with
+# the node and container that keep it, or nothing if no task has it.
+transfer_record() {
+  local id="$1" i
+  for i in $ALL_LIST; do
+    [ "${IS_APP[$i]}" = 1 ] || continue
+    nexec "$i" sh -c '
+      for c in $(docker ps -q --filter label=com.docker.swarm.service.name=http); do
+        r=$(docker exec "$c" cat "/tmp/transfers/$1" 2>/dev/null) && { echo "$r node=$2 container=$c"; exit 0; }
+      done
+      exit 1' _ "$id" "$i" && return 0
+  done
+  return 0
+}
+
+# check_transfers LABEL NODE...: through each node given, upload and download BYTES bytes. Each
+# direction has a check of its own: the server's record of what it received or sent, and the
+# client's record of what it received.
+BYTES=1048576
+DAEMON_STARTED=0
+check_transfers() {
+  local label="$1" i ip out id rec
+  shift
+  for i in "$@"; do
+    ip=${NODE_IP[$i]}
+
+    id="$RUN_ID-node$i-up-$RANDOM"
+    out=$(run_docker exec "$CLIENT" curl -sS --max-time 30 --data-binary @/tmp/payload \
+      "http://$ip/cgi-bin/upload?id=$id" 2>&1)
+    rec=$(transfer_record "$id")
+    log_detail "upload $id: server's record: ${rec:-none}; client's output: $out"
+    check_eq "$label: through node $i, the server receives all $BYTES bytes of an upload" \
+      "$BYTES" "$(field received "$rec")" dump_node_rules_$i ||
+      log "  the server's record of upload $id: ${rec:-none: no task started to serve the request}"
+    check_eq "$label: through node $i, the client receives the server's reply to the upload" \
+      "$BYTES" "$(field received "${out//::ffff:/}")" dump_node_rules_$i ||
+      printf '%s\n' "$out" | log_excerpt "  curl's output:" 5
+
+    id="$RUN_ID-node$i-down-$RANDOM"
+    out=$(run_docker exec "$CLIENT" curl -sS --max-time 30 -o /dev/null -w '%{size_download}' \
+      "http://$ip/cgi-bin/download?bytes=$BYTES&id=$id" 2>&1)
+    rec=$(transfer_record "$id")
+    log_detail "download $id: server's record: ${rec:-none}; client's output: $out"
+    check_eq "$label: through node $i, the server sends all $BYTES bytes of a download" \
+      "$BYTES" "$(field sent "$rec")" dump_node_rules_$i ||
+      log "  the server's record of download $id: ${rec:-none: no task started to serve the request}"
+    check_eq "$label: through node $i, the client receives all $BYTES bytes of a download" \
+      "$BYTES" "$out" dump_node_rules_$i
+  done
+}
+
+# ---------------------------------------------------------------------------------------------
+# The daemon
+
+# A script, run in a node, that prints the daemon's rules: those of the ingress_sbox namespace,
+# then, for each of the service's task containers, its mangle table, policy rules and routes.
+RULES_SCRIPT='
+sbox=/var/run/docker/netns/ingress_sbox
+echo "== ingress_sbox: nat POSTROUTING, mangle POSTROUTING, raw PREROUTING"
+nsenter --net=$sbox iptables -t nat -S POSTROUTING
+nsenter --net=$sbox iptables -t mangle -S POSTROUTING
+nsenter --net=$sbox iptables -t raw -S PREROUTING
+for id in $(docker ps -q --filter label=com.docker.swarm.service.name=http); do
+  pid=$(docker inspect --format "{{.State.Pid}}" $id)
+  echo "== task container $id (pid $pid): mangle, rules, routes"
+  nsenter -n -t $pid iptables -t mangle -S
+  nsenter -n -t $pid ip rule
+  nsenter -n -t $pid ip route show table all | grep -v "^local\|^broadcast\|^multicast"
+done
+'
+
+define_rule_dumps() {
+  local i
+  for i in $(seq 1 "$NODES"); do
+    eval "dump_node_rules_$i() { nexec $i bash -c \"\$RULES_SCRIPT\"; }"
+  done
+}
+
+# Print the number of containers the daemon on node I has finished configuring.
+configured_count() {
+  nexec "$1" sh -c 'grep -c "Finished configuring launched container" /var/log/dird.log 2>/dev/null || echo 0'
+}
+
+# A script, run in a node, that writes the node's metadata for the service's tasks, in the file
+# /run/dird-test/node that each task mounts: the node's ingress address, given in the variable IP,
+# and whether the daemon runs, with its command line read from /proc. It succeeds if the daemon
+# runs.
+NODE_META_SCRIPT='
+f=/run/dird-test/node daemon=/usr/local/sbin/docker-ingress-routing-daemon
+running=0 cmdline=
+pid=$(cat /run/dird-test/daemon.pid 2>/dev/null)
+if [ -n "$pid" ] && [ -r /proc/$pid/cmdline ]; then
+  set -- $(tr "\0" " " </proc/$pid/cmdline)
+  # The daemon is a script, so its command line is that of its interpreter: "bash <daemon> ...".
+  if [ "$2" = "$daemon" ]; then shift; running=1 cmdline="$*"; fi
+fi
+printf "node_ingress_ip=%s\ndird_running=%s\ndird_cmdline=%s\n" "$IP" "$running" "$cmdline" >$f.tmp &&
+  mv $f.tmp $f
+[ $running = 1 ]
+'
+
+# node_meta I: write node I's metadata file; succeed if the daemon runs on node I.
+node_meta() {
+  nexec "$1" env IP="${SBOX_IP[$1]}" bash -c "$NODE_META_SCRIPT"
+}
+
+start_daemon() {
+  local i="$1"
+  nexec "$i" sh -c 'cp /opt/dird/docker-ingress-routing-daemon /usr/local/sbin/ && touch /var/log/dird.log'
+  run_docker exec -d "${NODE[$i]}" bash -c \
+    'echo $$ >/run/dird-test/daemon.pid; exec /usr/local/sbin/docker-ingress-routing-daemon --install --preexisting --iptables-wait-seconds 5 --ingress-gateway-ips "$1" >>/var/log/dird.log 2>&1' \
+    _ "$LB_IPS"
+}
+
+# A check, run in a node, that the daemon's rules are as the node's roles require: the
+# ingress_sbox rules on a load balancer and on no other node, and in each task container, the
+# mangle rule and one policy rule per load balancer.
+# Arguments: the number of load balancers; 1 if the node is a load balancer; 1 if it runs a task.
+DAEMON_RULES_CHECK='
+lbs=$1 is_lb=$2 is_app=$3
+sbox=/var/run/docker/netns/ingress_sbox
+if [ "$is_lb" = 1 ]; then
+  nsenter --net=$sbox iptables -t nat -S POSTROUTING | grep -q -- "-m ipvs --ipvs -j ACCEPT" || { echo "no ipvs ACCEPT rule in ingress_sbox nat POSTROUTING"; exit 1; }
+  nsenter --net=$sbox iptables -t mangle -S POSTROUTING | grep -q -- "-j TOS --set-tos" || { echo "no TOS rule in ingress_sbox mangle POSTROUTING"; exit 1; }
+else
+  if nsenter --net=$sbox iptables -t nat -S POSTROUTING 2>/dev/null | grep -- "-m ipvs --ipvs -j ACCEPT"; then echo "the node is not a load balancer, but has the ipvs ACCEPT rule"; exit 1; fi
+  if nsenter --net=$sbox iptables -t mangle -S POSTROUTING 2>/dev/null | grep -- "-j TOS --set-tos"; then echo "the node is not a load balancer, but has the TOS rule"; exit 1; fi
+fi
+n=0
+for id in $(docker ps -q --filter label=com.docker.swarm.service.name=http); do
+  n=$((n + 1))
+  pid=$(docker inspect --format "{{.State.Pid}}" $id)
+  nsenter -n -t $pid iptables -t mangle -S OUTPUT | grep -q docker-ingress-routing-daemon || { echo "task $id: no daemon mangle rule"; exit 1; }
+  rules=$(nsenter -n -t $pid ip rule | grep -c fwmark)
+  [ "$rules" -eq "$lbs" ] || { echo "task $id: $rules fwmark policy rules, expected $lbs"; nsenter -n -t $pid ip rule; exit 1; }
+done
+if [ "$is_app" = 1 ]; then
+  [ $n -gt 0 ] || { echo "no task containers on this node"; exit 1; }
+else
+  [ $n -eq 0 ] || { echo "$n task containers on a node that should run none"; exit 1; }
+fi
+'
+
+DAEMON_RULES_ABSENT='
+sbox=/var/run/docker/netns/ingress_sbox
+if nsenter --net=$sbox iptables -t nat -S POSTROUTING | grep -- "-m ipvs --ipvs -j ACCEPT"; then exit 1; fi
+if nsenter --net=$sbox iptables -t mangle -S POSTROUTING | grep -- "-j TOS --set-tos"; then exit 1; fi
+exit 0
+'
+
+# ---------------------------------------------------------------------------------------------
+# Failure dump
+
+failure_dump() {
+  local dir="$RESULTS/dump" i f
+  mkdir -p "$dir"
+  for i in $(seq 1 "$NODES"); do
+    f="$dir/node$i.txt"
+    {
+      echo "### docker inspect state"; docker inspect --format '{{json .State}}' "${NODE[$i]}"
+      echo "### node-init output (docker logs)"; docker logs "${NODE[$i]}" 2>&1 | tail -n 100
+      echo "### swarm nodes"; nexec "$i" docker node ls
+      echo "### service tasks"; nexec "$i" docker service ps http --no-trunc
+      echo "### node metadata (/run/dird-test/node)"; nexec "$i" cat /run/dird-test/node
+      echo "### daemon log"; nexec "$i" cat /var/log/dird.log
+      echo "### rules"; nexec "$i" bash -c "$RULES_SCRIPT"
+      echo "### ingress_sbox IPVS table"; nexec "$i" nsenter --net=/var/run/docker/netns/ingress_sbox cat /proc/net/ip_vs
+      echo "### dockerd log (last 200 lines)"; nexec "$i" tail -n 200 /var/log/dockerd.log
+    } >"$f" 2>&1
+    if [ "$DAEMON_STARTED" = "1" ]; then
+      log_excerpt "Node $i: daemon log (full dump: $f):" 25 < <(nexec "$i" cat /var/log/dird.log 2>&1)
+    fi
+    log_excerpt "Node $i: rules (full dump: $f):" 40 < <(nexec "$i" bash -c "$RULES_SCRIPT" 2>&1)
+  done
+  { echo "### client"; run_docker exec "$CLIENT" ip addr; run_docker exec "$CLIENT" iptables -S; } \
+    >"$dir/client.txt" 2>&1
+  return 0
+}
+
+# ---------------------------------------------------------------------------------------------
+# Run
+
+[ -e /dev/kvm ] || skip "no /dev/kvm: RunCVM's nodes need KVM"
+docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q "\"$RUNTIME\"" ||
+  skip "Docker has no '$RUNTIME' runtime: install RunCVM"
+
+log "Run $RUN_ID: distro $DISTRO, kernel ${KERNEL:-the RunCVM default}, $NODES nodes ($LB_NODES load balancers, tasks on load balancers: $([ "$APP_ON_LB" = 1 ] && echo yes || echo no)), MTU $MTU, ingress MTU option ${INGRESS_MTU:-unset}, client MTU ${CLIENT_MTU:-$MTU}, blackhole $BLACKHOLE"
+{
+  printf 'distro\t%s\nkernel_option\t%s\nnodes\t%s\nmtu\t%s\ningress_mtu\t%s\nclient_mtu\t%s\nblackhole\t%s\n' \
+    "$DISTRO" "$KERNEL" "$NODES" "$MTU" "$INGRESS_MTU" "$CLIENT_MTU" "$BLACKHOLE"
+  printf 'lb_nodes\t%s\napp_on_lb\t%s\n' "$LB_NODES" "$APP_ON_LB"
+  printf 'runcvm\t%s\n' "$(cat /opt/runcvm/VERSION 2>/dev/null)"
+  printf 'host_docker\t%s\n' "$(docker version --format '{{.Server.Version}}')"
+  printf 'dird\t%s %s\n' "$(sed -n 's/^VERSION=//p' "$DAEMON")" "$(sha256sum <"$DAEMON" | cut -c1-12)"
+} >"$RESULTS/params.tsv"
+
+reap_stale
+
+read -r DOCKER_VERSION DOCKER_SHA256 <<<"$(version_of docker-static)"
+ALPINE=$(image_ref alpine:3.24)
+NODE_IMAGE=$(build_image dird-test-node "$HERE/node" "BASE=$(image_ref "$DISTRO")" "FETCH=$ALPINE" \
+  "DOCKER_VERSION=$DOCKER_VERSION" "DOCKER_SHA256=$DOCKER_SHA256") || exit 2
+SERVICE_IMAGE=$(build_image dird-test-service "$HERE/service" "BASE=$ALPINE") || exit 2
+CLIENT_IMAGE=$(build_image dird-test-client "$HERE/client" "BASE=$ALPINE") || exit 2
+
+# The code under test, copied so that the nodes see this run's version even if the checkout
+# changes during the run.
+mkdir -p "$RESULTS/dird"
+install -m 0755 "$DAEMON" "$RESULTS/dird/docker-ingress-routing-daemon"
+
+log "Creating network $NET (MTU $MTU) and $NODES node VMs from $NODE_IMAGE ..."
+run_docker network create "${LABELS[@]}" --opt com.docker.network.driver.mtu="$MTU" "$NET" >/dev/null ||
+  die "creating the network failed"
+
+for i in $(seq 1 "$NODES"); do
+  run_docker run -d "${LABELS[@]}" --runtime="$RUNTIME" --init \
+    --name "${NODE[$i]}" --hostname "node$i" --network "$NET" --memory "$NODE_MEMORY" \
+    --env RUNCVM_DISKS="/disks/docker,/var/lib/docker,ext4,$NODE_DISK" \
+    --env RUNCVM_VIRTIOFSD_CACHE=none \
+    ${KERNEL:+--env RUNCVM_KERNEL="$KERNEL"} \
+    --mount type=bind,src="$RESULTS/dird",dst=/opt/dird,readonly \
+    "$NODE_IMAGE" >/dev/null || die "starting node $i failed"
+done
+
+declare -A NODE_IP
+for i in $(seq 1 "$NODES"); do
+  if ! wait_for "node $i's dockerd answers" 300 nexec "$i" docker version; then
+    check_nodes_running
+    docker logs -n 40 "${NODE[$i]}" 2>&1 | log_excerpt "Node $i's output:" 40
+    die "node $i's dockerd did not start"
+  fi
+  NODE_IP[$i]=$(net_ip "${NODE[$i]}")
+  printf 'node%s\t%s\t%s\n' "$i" "$(nexec "$i" uname -r)" "$(nexec "$i" iptables -V)" >>"$RESULTS/params.tsv"
+  log "Node $i: ${NODE_IP[$i]}, kernel $(nexec "$i" uname -r), $(nexec "$i" iptables -V)"
+done
+
+log "Loading the service image into the nodes ..."
+for i in $(seq 1 "$NODES"); do
+  docker save "$SERVICE_IMAGE" | DOCKER_TIMEOUT=300 run_docker exec -i "${NODE[$i]}" docker load >>"$LOG" 2>&1 ||
+    die "loading the service image into node $i failed"
+done
+
+log "Forming the swarm ..."
+mexec docker swarm init --advertise-addr "${NODE_IP[1]}" >>"$LOG" 2>&1 || die "docker swarm init failed"
+TOKEN=$(mexec docker swarm join-token -q worker) || die "reading the join token failed"
+for i in $(seq 2 "$NODES"); do
+  wait_for "node $i joins the swarm" 60 nexec "$i" docker swarm join --token "$TOKEN" "${NODE_IP[1]}:2377" ||
+    die "node $i did not join the swarm"
+done
+# Print the swarm's nodes, and succeed if all are Ready.
+swarm_ready() {
+  local out
+  out=$(mexec docker node ls) || return 1
+  echo "$out"
+  [ "$(grep -c ' Ready ' <<<"$out")" -eq "$NODES" ]
+}
+wait_for "all $NODES nodes are Ready" 120 swarm_ready || die "the swarm did not form"
+
+if [ -n "$INGRESS_MTU" ]; then
+  log "Recreating the ingress network with com.docker.network.driver.mtu=$INGRESS_MTU ..."
+  echo y | run_docker exec -i "${NODE[1]}" docker network rm ingress >>"$LOG" 2>&1
+  # The swarm removes the old ingress in the background, after 'docker network inspect' reports
+  # it gone; until it has, the creation fails, so the creation itself is retried.
+  wait_for "the new ingress network is created" 60 mexec docker network create --driver=overlay \
+    --ingress --subnet=10.0.0.0/24 --gateway=10.0.0.1 \
+    --opt com.docker.network.driver.mtu="$INGRESS_MTU" ingress ||
+    die "recreating the ingress network failed"
+fi
+
+log "Creating the service on nodes$(for i in $ALL_LIST; do [ "${IS_APP[$i]}" = 1 ] && printf ' %s' "$i"; done) ..."
+for i in $ALL_LIST; do
+  nexec "$i" sh -c 'mkdir -p /run/dird-test && : >/run/dird-test/node' ||
+    die "making node $i's metadata directory failed"
+done
+for i in $ALL_LIST; do
+  [ "${IS_APP[$i]}" = 1 ] || continue
+  mexec docker node update --label-add dird-test.app=1 "node$i" >>"$LOG" 2>&1 ||
+    die "labelling node $i as an application node failed"
+done
+mexec docker service create --detach --name http --mode global --publish published=80,target=80 \
+  --constraint node.labels.dird-test.app==1 \
+  --env 'DIRD_TEST_NODE={{.Node.Hostname}}' --env 'DIRD_TEST_TASK={{.Task.Name}}' \
+  --mount type=bind,src=/run/dird-test,dst=/run/dird-test,readonly \
+  --no-resolve-image "$SERVICE_IMAGE" >>"$LOG" 2>&1 || die "creating the service failed"
+# Print the service's tasks, with their errors, and succeed if a task runs on every application
+# node.
+service_running() {
+  local out
+  out=$(mexec docker service ps http --no-trunc --format '{{.Node}} {{.DesiredState}} {{.CurrentState}} {{.Error}}') ||
+    return 1
+  echo "$out"
+  [ "$(grep -c ' Running Running ' <<<"$out")" -eq "$APP_COUNT" ]
+}
+wait_for "the service runs a task on every application node" 180 service_running ||
+  die "the service did not start"
+
+INGRESS_SUBNET=$(mexec docker network inspect ingress --format '{{(index .IPAM.Config 0).Subnet}}')
+LB_IPS=
+sbox_ip() {
+  nexec "$1" docker network inspect ingress \
+    --format '{{with index .Containers "ingress-sbox"}}{{.IPv4Address}}{{end}}' | grep -q .
+}
+declare -A SBOX_IP
+for i in $ALL_LIST; do
+  wait_for "node $i's ingress-sbox has an address" 60 sbox_ip "$i" || die "node $i has no ingress-sbox"
+  ip=$(nexec "$i" docker network inspect ingress \
+    --format '{{with index .Containers "ingress-sbox"}}{{.IPv4Address}}{{end}}')
+  SBOX_IP[$i]=${ip%/*}
+  [ "${IS_LB[$i]}" = 1 ] && LB_IPS+="${LB_IPS:+,}${ip%/*}"
+done
+for i in $ALL_LIST; do node_meta "$i"; done
+log "Ingress subnet $INGRESS_SUBNET; ingress addresses:$(for i in $ALL_LIST; do printf ' node %s %s' "$i" "${SBOX_IP[$i]}"; done); load balancers: $LB_IPS"
+printf 'ingress_subnet\t%s\nlb_ips\t%s\n' "$INGRESS_SUBNET" "$LB_IPS" >>"$RESULTS/params.tsv"
+
+log "Starting the client ..."
+run_docker run -d "${LABELS[@]}" --name "$CLIENT" --network "$NET" --cap-add NET_ADMIN "$CLIENT_IMAGE" \
+  >/dev/null || die "starting the client failed"
+CLIENT_IP=$(net_ip "$CLIENT")
+if [ -n "$CLIENT_MTU" ]; then
+  run_docker exec "$CLIENT" ip link set eth0 mtu "$CLIENT_MTU" || die "setting the client's MTU failed"
+fi
+if [ "$BLACKHOLE" = "1" ]; then
+  run_docker exec "$CLIENT" iptables -A INPUT -p icmp --icmp-type fragmentation-needed -j DROP ||
+    die "setting the client's ICMP blackhole failed"
+fi
+run_docker exec "$CLIENT" sh -c "head -c $BYTES /dev/urandom >/tmp/payload" || die "making the payload failed"
+log "Client: $CLIENT_IP"
+
+define_rule_dumps
+
+log "Phase 1: without the daemon"
+check_addresses "without the daemon" ingress $ALL_LIST
+
+log "Phase 2: starting the daemon on every node"
+DAEMON_STARTED=1
+for i in $ALL_LIST; do
+  start_daemon "$i" || die "starting the daemon on node $i failed"
+  wait_for "node $i's daemon runs" 30 node_meta "$i" || die "the daemon did not start on node $i"
+done
+DAEMON_STATE=running
+daemon_configured() { [ "$(configured_count "$1")" -ge 1 ]; }
+for i in $ALL_LIST; do
+  if [ "${IS_APP[$i]}" = 0 ]; then
+    :
+  elif wait_for "node $i's daemon configures its existing task" 60 daemon_configured "$i"; then
+    record PASS "the daemon on node $i configures the task that was running when it started"
+  else
+    record FAIL "the daemon on node $i configures the task that was running when it started"
+    nexec "$i" cat /var/log/dird.log 2>&1 | log_excerpt "  node $i's daemon log:" 30
+  fi
+  check "the daemon's rules on node $i suit its roles" \
+    nexec "$i" bash -c "$DAEMON_RULES_CHECK" _ "$LB_NODES" "${IS_LB[$i]}" "${IS_APP[$i]}"
+done
+
+# check_other_nodes LABEL: through each node that is not a load balancer, check what a request
+# gets: Docker's ingress mesh still serves it, masqueraded to the node's own ingress address,
+# because the daemon changes no rule of that node's ingress_sbox.
+check_other_nodes() {
+  [ -n "$OTHER_LIST" ] || return 0
+  check_addresses "$1, not a load balancer" entry $OTHER_LIST
+}
+
+log "Phase 3: with the daemon"
+check_addresses "with the daemon" client $LB_LIST
+check_other_nodes "with the daemon"
+
+log "Phase 4: new tasks, configured from the daemon's container start events"
+declare -A BEFORE
+for i in $ALL_LIST; do BEFORE[$i]=$(configured_count "$i"); done
+DOCKER_TIMEOUT=300 mexec docker service update --force --detach=false http >>"$LOG" 2>&1 ||
+  log "docker service update --force did not finish cleanly; the checks follow"
+wait_for "the service runs a task on every application node again" 180 service_running
+daemon_reconfigured() { [ "$(configured_count "$1")" -gt "${BEFORE[$1]}" ]; }
+for i in $ALL_LIST; do
+  [ "${IS_APP[$i]}" = 1 ] || continue
+  if wait_for "node $i's daemon configures its new task" 60 daemon_reconfigured "$i"; then
+    record PASS "the daemon on node $i configures its new task from the container start event"
+  else
+    record FAIL "the daemon on node $i configures its new task from the container start event"
+    nexec "$i" cat /var/log/dird.log 2>&1 | log_excerpt "  node $i's daemon log:" 30
+  fi
+  check "the daemon's rules on node $i suit its roles, with its new task" \
+    nexec "$i" bash -c "$DAEMON_RULES_CHECK" _ "$LB_NODES" "${IS_LB[$i]}" "${IS_APP[$i]}"
+done
+check_addresses "with the daemon, new tasks" client $LB_LIST
+check_other_nodes "with the daemon, new tasks"
+
+log "Phase 5: large transfers"
+check_transfers "with the daemon" $LB_LIST
+
+log "Phase 6: uninstalling the daemon"
+for i in $ALL_LIST; do
+  nexec "$i" pkill -f /usr/local/sbin/docker-ingress-routing-daemon
+  wait_for "node $i's daemon stops" 30 eval '! node_meta '"$i"
+  check "the daemon's --uninstall succeeds on node $i" \
+    nexec "$i" /usr/local/sbin/docker-ingress-routing-daemon --uninstall --iptables-wait-seconds 5
+  check "the daemon's ingress_sbox rules are gone from node $i" \
+    nexec "$i" bash -c "$DAEMON_RULES_ABSENT"
+done
+DAEMON_STATE=stopped
+check_addresses "after --uninstall" ingress $ALL_LIST
+
+exit 0

@@ -1,0 +1,14 @@
+#!/bin/sh
+# Count the bytes of the request body, and reply with the count, the task's metadata and the
+# client address. With id=<id> in the query string, also record the count in /tmp/transfers/<id>,
+# so that the harness can read what arrived even if the reply does not arrive.
+. /www/lib/meta.sh
+id=$(query_param id)
+if [ -n "$id" ]; then
+  mkdir -p /tmp/transfers
+  echo "started=1 expected=${CONTENT_LENGTH:-0}" >"/tmp/transfers/$id"
+fi
+received=$(head -c "${CONTENT_LENGTH:-0}" | wc -c)
+[ -n "$id" ] && echo "started=1 expected=${CONTENT_LENGTH:-0} received=$received" >"/tmp/transfers/$id"
+printf 'Content-Type: text/plain\r\n\r\n'
+echo "$(meta) remote_addr=$REMOTE_ADDR received=$received"

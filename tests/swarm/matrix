@@ -1,0 +1,19 @@
+# The runs of tests/swarm/run that CI makes, one per line: <set> <tests/swarm/run options>.
+#
+#   pr       every pull request that is ready for review, every push to main, and nightly
+#   nightly  nightly, and pull requests labelled ci:all
+#
+# The images that --distro names, and their digests, are in tests/swarm/versions. --kernel names a
+# kernel that the pinned RunCVM bundles; without it, the node boots RunCVM's kernel for its
+# distribution.
+
+pr       --distro alpine:3.24 --nodes 3
+pr       --distro alpine:3.24 --nodes 1
+pr       --distro debian:trixie-slim --nodes 3 --mtu 9000 --ingress-mtu 9000
+pr       --distro debian:trixie-slim --nodes 4 --lb-nodes 2 --no-app-on-lb
+nightly  --distro ubuntu:24.04 --nodes 3
+nightly  --distro almalinux:10 --nodes 3
+nightly  --distro fedora:45 --nodes 3
+nightly  --distro opensuse/leap:16.1 --nodes 3
+nightly  --distro ubuntu:24.04 --kernel debian --nodes 3
+nightly  --distro ubuntu:24.04 --nodes 4 --lb-nodes 2
