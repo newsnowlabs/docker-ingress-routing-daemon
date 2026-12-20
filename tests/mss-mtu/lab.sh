@@ -97,6 +97,10 @@ ip link add l1 netns "${ns[lb]}" type veth peer name eth0 netns "${ns[srv]}"
 ip link add eth1 netns "${ns[srv]}" type veth peer name g0 netns "${ns[gw]}"
 
 in_ns client ip addr add 203.0.113.10/24 dev c0; in_ns client ip link set c0 mtu $CLIENT_MTU up
+# The client's link to lb must drop each segment larger than lb's 1500-byte side, as a 1500-byte hop
+# on the outside path does. A veth device passes a segmentation-offload packet of any size to its
+# peer, so the client segments in software.
+in_ns client ethtool -K c0 tso off gso off >/dev/null
 in_ns client ip route add default via 203.0.113.1
 
 in_ns lb ip addr add 203.0.113.1/24 dev l0; in_ns lb ip link set l0 up

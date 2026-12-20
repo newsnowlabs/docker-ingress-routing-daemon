@@ -45,13 +45,13 @@ tests/mss-mtu/run-matrix.sh --userns
 
 The matrix also forces a SYN-cookie handshake and verifies the accepted socket mark. For a jumbo default interface, it tests both an explicit MTU and a locked MTU on the default route, checking the installed policy route and data transfer.
 
-A run as root and a run with `--userns` both require util-linux (`unshare` and `nsenter`), iproute2, iptables and Python 3. The lab holds each namespace open with a process and uses a private xtables lock. Each invocation creates its own topology without mounting anything under /run. In a sandbox, the command needs permission to create namespaces and configure networking inside them.
+A run as root and a run with `--userns` both require util-linux (`unshare` and `nsenter`), iproute2, iptables, ethtool and Python 3. The lab holds each namespace open with a process and uses a private xtables lock. Each invocation creates its own topology without mounting anything under /run. In a sandbox, the command needs permission to create namespaces and configure networking inside them.
 
 The lab has these limitations:
 
 - It does not use IPVS or VXLAN.
 - `lb` does the DNAT and the TOS marking in one namespace. Docker does them across the host and `ingress_sbox`.
-- The jumbo-client cases model a silent drop at a 1500-byte hop. A veth interface drops a frame that is larger than its peer's MTU, and sends no ICMP message.
+- The jumbo-client cases model a silent drop at a 1500-byte hop. The client's veth link to `lb` drops each packet larger than 1500 bytes without an ICMP message. The lab turns off segmentation offload on the client's interface, because a veth link passes an offloaded packet of any size.
 
 ## `ingress-mtu.sh`
 

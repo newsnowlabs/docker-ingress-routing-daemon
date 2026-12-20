@@ -2,7 +2,7 @@
 # Runs lab.sh across DIRD versions, ingress MTUs and client MTUs, and checks the results.
 # See https://github.com/newsnowlabs/docker-ingress-routing-daemon/issues/43
 #
-# Requires: root or --userns, iproute2, iptables, python3, git; run on a disposable host or VM.
+# Requires: root or --userns, iproute2, iptables, ethtool, python3, git; run on a disposable host or VM.
 #
 # Usage: run-matrix.sh [--userns] [<pre-fix-ref> [<proposal-ref>]]
 #
@@ -82,7 +82,7 @@ check "clamping outgoing SYN-ACKs (by service source port) works around it"    b
 
 echo "### Fix as proposed in #43 (tcp_fwmark_accept + SYN MARK)"
 check "proposal, 1450 ingress: MSS derived from ingress route"                 proposal 1450 1500 blackhole - 1398 3000 report 2
-check "proposal, 1550 ingress, jumbo client: advertised MSS 1498 exceeds the client path, server->client reply stalls" proposal 1550 9000 blackhole - 1498 3000 none
+check "proposal, 1550 ingress, jumbo client: advertised MSS 1498 exceeds the client path, both directions stall" proposal 1550 9000 blackhole - 1498 0 none
 
 echo "### Full fix (proposal + policy route MTU cap)"
 for O in 1450 1500 1550 8950; do
