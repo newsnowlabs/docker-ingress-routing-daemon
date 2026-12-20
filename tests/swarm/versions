@@ -7,7 +7,7 @@
 # image          an image the tests use, by tag and digest: the node images' distributions, and
 #                the base of the client and service images
 
-runcvm         v2.0.0-pre9
+runcvm         v2.0.0-pre10
 docker-host    29.10.2
 docker-static  29.10.2 6813af07af22b513006ef8c5a06ce9de8e19342274fdd300999ebd11ef5501d9
 
