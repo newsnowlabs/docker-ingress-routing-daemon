@@ -156,8 +156,9 @@ route_ingress() {
       # 2. Map the TOS value on any incoming packets to a connection mark, using the same value.
       nsenter -n -t $NID iptables "${IPTABLES_OPTS[@]}" -t mangle -A PREROUTING -m tos --tos $NODE_ID/0xff -j CONNMARK --set-xmark $NODE_ID/0xffffffff
 
-      # 2.1 Mark TCP packets arriving on the ingress interface. With SYN cookies, Linux
-      #     reconstructs the socket from the final ACK and inherits that packet's mark.
+      # 2.1 Mark TCP packets arriving on the ingress interface. Through tcp_fwmark_accept, a SYN's
+      #     mark selects the policy route of the SYN-ACK, and so the MSS it advertises. With SYN
+      #     cookies, Linux reconstructs the socket from the final ACK and inherits that packet's mark.
       nsenter -n -t $NID iptables "${IPTABLES_OPTS[@]}" -t mangle -A PREROUTING -i "$CIF" -p tcp -m tos --tos $NODE_ID/0xff -j MARK --set-xmark $NODE_ID/0xffffffff
 
       # 4. Select the correct routing table to use, according to the firewall mark on the outgoing packet.
