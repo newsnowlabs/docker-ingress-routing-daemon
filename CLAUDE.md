@@ -68,6 +68,9 @@ and nightly, under nested KVM on GitHub's `ubuntu-24.04` runners, with a pinned 
 image installed. Draft pull requests run nothing. The same harness runs on any local KVM host that
 has RunCVM installed.
 
+Open each pull request as a draft, add its CI labels (e.g. `ci:all`), then mark it ready: a pull
+request opened with a label starts two runs, and CI cancels one of them.
+
 ### Adding a test scenario
 
 - **Log what explains a failure.** A failing run is debugged from its log alone: the swarm's VMs
