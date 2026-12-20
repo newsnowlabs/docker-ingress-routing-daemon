@@ -14,8 +14,16 @@
 #   --ingress-mtu <n>     recreate the swarm's ingress network with this
 #                         com.docker.network.driver.mtu option (default: Docker's own ingress)
 #   --client-mtu <n>      the client's own interface MTU (default: the network's)
-#   --blackhole           the client drops ICMP "fragmentation needed" messages, so that path MTU
-#                         discovery fails, as it does behind some firewalls
+#   --outside-mtu <n>     put the client behind a router whose routes to and from the nodes
+#                         have this MTU: a hop on the outside path
+#   --blackhole           drop ICMP "fragmentation needed" messages, so that path MTU discovery
+#                         fails, as it does behind some firewalls: the client drops those it
+#                         receives or, with --outside-mtu, the router drops those it sends
+#   --syncookies          make the service's tasks answer every connection with a SYN cookie
+#                         (net.ipv4.tcp_syncookies=2)
+#   --iptables legacy     select the nodes' legacy iptables back end (default: the
+#                         distribution's own); needs iptables-legacy in the node image and the
+#                         legacy iptables modules in the kernel
 #   --daemon <path>       the daemon to test (default: docker-ingress-routing-daemon in this
 #                         checkout)
 #   --lb-nodes <n>        nodes 1 to n are the load balancers: the daemon on every node gets
@@ -33,7 +41,7 @@
 #   1. without the daemon: the service sees ingress-network addresses (masquerading);
 #   2. starts the daemon on every node with --preexisting, and checks its rules;
 #   3. checks that the service sees the client's own address, through every node, and that the
-#      requests reach every task;
+#      requests reach every task; checks the MSS that the service's SYN-ACK advertises;
 #   4. recreates the service's tasks, and checks again (the daemon's container start events);
 #   5. checks large uploads and downloads through every load-balancer node;
 #   6. runs the daemon with --uninstall, and checks that masquerading resumes.
@@ -52,7 +60,10 @@ NODES=3
 MTU=1500
 INGRESS_MTU=
 CLIENT_MTU=
+OUTSIDE_MTU=
 BLACKHOLE=0
+SYNCOOKIES=0
+IPTABLES_BACKEND=
 DAEMON=
 LB_NODES=
 APP_ON_LB=1
@@ -70,6 +81,9 @@ while [ $# -gt 0 ]; do
     --ingress-mtu) INGRESS_MTU="$2"; shift 2 ;;
     --client-mtu) CLIENT_MTU="$2"; shift 2 ;;
     --blackhole) BLACKHOLE=1; shift ;;
+    --outside-mtu) OUTSIDE_MTU="$2"; shift 2 ;;
+    --syncookies) SYNCOOKIES=1; shift ;;
+    --iptables) IPTABLES_BACKEND="$2"; shift 2 ;;
     --daemon) DAEMON="$2"; shift 2 ;;
     --lb-nodes) LB_NODES="$2"; shift 2 ;;
     --no-app-on-lb) APP_ON_LB=0; shift ;;
@@ -97,6 +111,7 @@ DAEMON=${DAEMON:-$REPO/docker-ingress-routing-daemon}
 . "$HERE/lib.sh"
 
 [ -f "$DAEMON" ] || die "no daemon at $DAEMON"
+case "$IPTABLES_BACKEND" in ''|legacy) ;; *) die "--iptables takes only 'legacy'" ;; esac
 
 # The roles of the nodes. Nodes 1 to LB_NODES are load balancers. An application node runs a task
 # of the service: every node that is not a load balancer and, unless --no-app-on-lb, every
@@ -157,8 +172,20 @@ build_image() {
 
 NET=$(unique net)
 CLIENT=$(unique client)
+ROUTER=$(unique router)
+CLIENT_NS_PID=
 NODE=()
 for i in $(seq 1 "$NODES"); do NODE[$i]=$(unique "node$i"); done
+
+# cexec COMMAND...: run COMMAND in the client: the client container or, with --outside-mtu, the
+# client's network namespace in the router container.
+cexec() {
+  if [ -n "$CLIENT_NS_PID" ]; then
+    run_docker exec "$ROUTER" nsenter -n -t "$CLIENT_NS_PID" "$@"
+  else
+    run_docker exec "$CLIENT" "$@"
+  fi
+}
 
 # nexec I COMMAND...: run COMMAND in node I.
 nexec() {
@@ -171,8 +198,15 @@ mexec() {
   nexec 1 "$@"
 }
 
+# net_ip CONTAINER [NETWORK]: print the container's address on NETWORK (default: the nodes').
 net_ip() {
-  docker inspect --format "{{(index .NetworkSettings.Networks \"$NET\").IPAddress}}" "$1"
+  docker inspect --format "{{(index .NetworkSettings.Networks \"${2:-$NET}\").IPAddress}}" "$1"
+}
+
+# net_subnet NETWORK: print the network's IPv4 subnet.
+net_subnet() {
+  docker network inspect --format '{{range .IPAM.Config}}{{.Subnet}} {{end}}' "$1" | tr ' ' '\n' |
+    grep -m1 '\.'
 }
 
 # Fail at once, with each stopped node's last log lines, if any node has stopped.
@@ -213,7 +247,7 @@ requests() {
   ip=${NODE_IP[$i]}
   for n in $(seq 1 "$REQUESTS"); do
     rc=0
-    out=$(run_docker exec "$CLIENT" curl -fsS --max-time 10 "http://$ip/cgi-bin/whoami" 2>&1) || rc=$?
+    out=$(cexec curl -fsS --max-time 10 "http://$ip/cgi-bin/whoami" 2>&1) || rc=$?
     if [ $rc -eq 0 ]; then
       echo "${out//::ffff:/}"
     else
@@ -329,7 +363,7 @@ check_transfers() {
     ip=${NODE_IP[$i]}
 
     id="$RUN_ID-node$i-up-$RANDOM"
-    out=$(run_docker exec "$CLIENT" curl -sS --max-time 30 --data-binary @/tmp/payload \
+    out=$(cexec curl -sS --max-time 30 --data-binary @/tmp/payload \
       "http://$ip/cgi-bin/upload?id=$id" 2>&1)
     rec=$(transfer_record "$id")
     log_detail "upload $id: server's record: ${rec:-none}; client's output: $out"
@@ -341,7 +375,7 @@ check_transfers() {
       printf '%s\n' "$out" | log_excerpt "  curl's output:" 5
 
     id="$RUN_ID-node$i-down-$RANDOM"
-    out=$(run_docker exec "$CLIENT" curl -sS --max-time 30 -o /dev/null -w '%{size_download}' \
+    out=$(cexec curl -sS --max-time 30 -o /dev/null -w '%{size_download}' \
       "http://$ip/cgi-bin/download?bytes=$BYTES&id=$id" 2>&1)
     rec=$(transfer_record "$id")
     log_detail "download $id: server's record: ${rec:-none}; client's output: $out"
@@ -453,6 +487,111 @@ exit 0
 '
 
 # ---------------------------------------------------------------------------------------------
+# MSS, policy route MTU and SYN cookies
+
+# A script, run in a node, that prints for the node's first task container the MTU of its
+# ingress interface, and the effective MTU of its default route: the lower of its interface's
+# MTU and any mtu metric on the route. Argument: the ingress subnet.
+TASK_MTU_SCRIPT='
+id=$(docker ps -q --filter label=com.docker.swarm.service.name=http | head -n 1)
+[ -n "$id" ] || { echo "no task container"; exit 1; }
+pid=$(docker inspect --format "{{.State.Pid}}" $id)
+cif=$(nsenter -n -t $pid ip -o route show "$1" | sed -n "s/.* dev \([^ ]*\).*/\1/p" | head -n 1)
+cif_mtu=$(nsenter -n -t $pid ip -o link show dev "$cif" | sed -n "s/.* mtu \([0-9]*\).*/\1/p")
+def=$(nsenter -n -t $pid ip -4 -o route show default | head -n 1)
+dif=$(echo "$def" | sed -n "s/.* dev \([^ ]*\).*/\1/p")
+def_mtu=$(nsenter -n -t $pid ip -o link show dev "$dif" | sed -n "s/.* mtu \([0-9]*\).*/\1/p")
+rmtu=$(echo "$def" | sed -n "s/.* mtu \(lock \)\{0,1\}\([0-9]*\).*/\2/p")
+[ -n "$rmtu" ] && [ "$rmtu" -lt "$def_mtu" ] && def_mtu=$rmtu
+echo "$cif_mtu $def_mtu $cif $dif"
+'
+
+# task_mtus I: print node I's task's ingress MTU, default route MTU and their interfaces.
+task_mtus() {
+  nexec "$1" sh -c "$TASK_MTU_SCRIPT" _ "$INGRESS_SUBNET"
+}
+
+# syn_ack_mss I: open a connection through node I, and print the MSS option of the SYN-ACK
+# that the client receives, or nothing if the client saw none.
+syn_ack_mss() {
+  cexec sh -c '
+    rm -f /tmp/synack
+    tcpdump -i any -nn -v -l -c 1 "src host $1 and src port 80 and tcp[tcpflags] & (tcp-syn|tcp-ack) == (tcp-syn|tcp-ack)" \
+      >/tmp/synack 2>/dev/null &
+    pid=$!
+    sleep 1
+    curl -s -o /dev/null --max-time 5 "http://$1/cgi-bin/whoami"
+    sleep 1
+    kill $pid 2>/dev/null; wait $pid 2>/dev/null
+    sed -n "s/.*mss \([0-9]*\).*/\1/p" /tmp/synack | head -n 1' _ "${NODE_IP[$1]}"
+}
+
+# check_mss LABEL NODE...: through each load-balancer node given, check that the SYN-ACK
+# advertises the MSS of the path that the task's replies take: the task's ingress MTU, capped at
+# its default route's MTU, less 40 bytes of IPv4 and TCP headers. The cap keeps the MSS within
+# what the outside world carries, as the default route stands in for it.
+check_mss() {
+  local label="$1" i j mtus cif_mtu def_mtu want got
+  shift
+  for j in $ALL_LIST; do [ "${IS_APP[$j]}" = 1 ] && break; done
+  mtus=$(task_mtus "$j") || { record FAIL "$label: reading node $j's task MTUs"; log "  $mtus"; return; }
+  read -r cif_mtu def_mtu _ <<<"$mtus"
+  case "$cif_mtu$def_mtu" in ''|*[!0-9]*) record FAIL "$label: reading node $j's task MTUs"; log "  read: $mtus"; return ;; esac
+  want=$(( (cif_mtu < def_mtu ? cif_mtu : def_mtu) - 40 ))
+  log_detail "node $j's task: ingress interface and default route (MTU, MTU, interfaces): $mtus"
+  for i in "$@"; do
+    got=$(syn_ack_mss "$i")
+    check_eq "$label: through node $i, the SYN-ACK advertises MSS $want (task ingress MTU $cif_mtu, default route MTU $def_mtu)" \
+      "$want" "$got" dump_node_rules_$i
+  done
+}
+
+# log_other_mss LABEL: log, without a check, the MSS through each node that is not a load
+# balancer, where Docker's masquerading, not the daemon's policy route, carries the replies.
+log_other_mss() {
+  local i
+  for i in $OTHER_LIST; do log "$1: through node $i, not a load balancer, the SYN-ACK advertises MSS $(syn_ack_mss "$i")"; done
+}
+
+# A check, run in a node, that each task's policy routes cap their MTU at the default route's
+# MTU where the task's ingress MTU exceeds it. Argument: the ingress subnet.
+ROUTE_CAP_CHECK='
+for id in $(docker ps -q --filter label=com.docker.swarm.service.name=http); do
+  pid=$(docker inspect --format "{{.State.Pid}}" $id)
+  cif=$(nsenter -n -t $pid ip -o route show "$1" | sed -n "s/.* dev \([^ ]*\).*/\1/p" | head -n 1)
+  cif_mtu=$(nsenter -n -t $pid ip -o link show dev "$cif" | sed -n "s/.* mtu \([0-9]*\).*/\1/p")
+  def=$(nsenter -n -t $pid ip -4 -o route show default | head -n 1)
+  dif=$(echo "$def" | sed -n "s/.* dev \([^ ]*\).*/\1/p")
+  def_mtu=$(nsenter -n -t $pid ip -o link show dev "$dif" | sed -n "s/.* mtu \([0-9]*\).*/\1/p")
+  rmtu=$(echo "$def" | sed -n "s/.* mtu \(lock \)\{0,1\}\([0-9]*\).*/\2/p")
+  [ -n "$rmtu" ] && [ "$rmtu" -lt "$def_mtu" ] && def_mtu=$rmtu
+  if [ "$cif_mtu" -le "$def_mtu" ]; then
+    echo "task $id: ingress MTU $cif_mtu does not exceed the default route MTU $def_mtu: no cap needed"
+    continue
+  fi
+  for t in $(nsenter -n -t $pid ip rule show | sed -n "s/.* fwmark [^ ]* lookup \([^ ]*\).*/\1/p"); do
+    r=$(nsenter -n -t $pid ip -o route show table $t | head -n 1)
+    echo "task $id: ingress MTU $cif_mtu, default route MTU $def_mtu; table $t: $r"
+    echo "$r" | grep -qE " mtu (lock )?$def_mtu( |\$)" || { echo "task $id: table $t lacks mtu $def_mtu"; exit 1; }
+  done
+done
+'
+
+# check_syncookies: check that each task answered connections with SYN cookies.
+check_syncookies() {
+  local i c n
+  for i in $ALL_LIST; do
+    [ "${IS_APP[$i]}" = 1 ] || continue
+    for c in $(nexec "$i" docker ps -q --filter label=com.docker.swarm.service.name=http); do
+      n=$(nexec "$i" docker exec "$c" awk '
+        /^TcpExt:/ { if (!h) { for (k = 2; k <= NF; k++) name[k] = $k; h = 1 } else { for (k = 2; k <= NF; k++) if (name[k] == "SyncookiesRecv") print $k } }' /proc/net/netstat)
+      check "node $i's task $c accepted connections with SYN cookies (SyncookiesRecv ${n:-unknown})" \
+        test "${n:-0}" -gt 0
+    done
+  done
+}
+
+# ---------------------------------------------------------------------------------------------
 # Failure dump
 
 failure_dump() {
@@ -476,8 +615,13 @@ failure_dump() {
     fi
     log_excerpt "Node $i: rules (full dump: $f):" 40 < <(nexec "$i" bash -c "$RULES_SCRIPT" 2>&1)
   done
-  { echo "### client"; run_docker exec "$CLIENT" ip addr; run_docker exec "$CLIENT" iptables -S; } \
-    >"$dir/client.txt" 2>&1
+  { echo "### client"; cexec ip addr; cexec ip route
+    cexec iptables -S; } >"$dir/client.txt" 2>&1
+  if [ -n "$OUTSIDE_MTU" ]; then
+    { echo "### router"; run_docker exec "$ROUTER" ip addr; run_docker exec "$ROUTER" ip route
+      run_docker exec "$ROUTER" iptables -S -v; run_docker exec "$ROUTER" nstat -az 2>/dev/null |
+        grep -iE "frag|IcmpOutDestUnreachs|ForwDatagrams"; } >"$dir/router.txt" 2>&1
+  fi
   return 0
 }
 
@@ -488,11 +632,12 @@ failure_dump() {
 docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q "\"$RUNTIME\"" ||
   skip "Docker has no '$RUNTIME' runtime: install RunCVM"
 
-log "Run $RUN_ID: distro $DISTRO, kernel ${KERNEL:-the RunCVM default}, $NODES nodes ($LB_NODES load balancers, tasks on load balancers: $([ "$APP_ON_LB" = 1 ] && echo yes || echo no)), MTU $MTU, ingress MTU option ${INGRESS_MTU:-unset}, client MTU ${CLIENT_MTU:-$MTU}, blackhole $BLACKHOLE"
+log "Run $RUN_ID: distro $DISTRO, kernel ${KERNEL:-the RunCVM default}, $NODES nodes ($LB_NODES load balancers, tasks on load balancers: $([ "$APP_ON_LB" = 1 ] && echo yes || echo no)), MTU $MTU, ingress MTU option ${INGRESS_MTU:-unset}, client MTU ${CLIENT_MTU:-$MTU}, outside MTU ${OUTSIDE_MTU:-none}, blackhole $BLACKHOLE, SYN cookies $SYNCOOKIES, iptables ${IPTABLES_BACKEND:-default}"
 {
   printf 'distro\t%s\nkernel_option\t%s\nnodes\t%s\nmtu\t%s\ningress_mtu\t%s\nclient_mtu\t%s\nblackhole\t%s\n' \
     "$DISTRO" "$KERNEL" "$NODES" "$MTU" "$INGRESS_MTU" "$CLIENT_MTU" "$BLACKHOLE"
   printf 'lb_nodes\t%s\napp_on_lb\t%s\n' "$LB_NODES" "$APP_ON_LB"
+  printf 'outside_mtu\t%s\nsyncookies\t%s\niptables\t%s\n' "$OUTSIDE_MTU" "$SYNCOOKIES" "$IPTABLES_BACKEND"
   printf 'runcvm\t%s\n' "$(cat /opt/runcvm/VERSION 2>/dev/null)"
   printf 'host_docker\t%s\n' "$(docker version --format '{{.Server.Version}}')"
   printf 'dird\t%s %s\n' "$(sed -n 's/^VERSION=//p' "$DAEMON")" "$(sha256sum <"$DAEMON" | cut -c1-12)"
@@ -522,6 +667,7 @@ for i in $(seq 1 "$NODES"); do
     --env RUNCVM_DISKS="/disks/docker,/var/lib/docker,ext4,$NODE_DISK" \
     --env RUNCVM_VIRTIOFSD_CACHE=none \
     ${KERNEL:+--env RUNCVM_KERNEL="$KERNEL"} \
+    ${IPTABLES_BACKEND:+--env DIRD_TEST_IPTABLES="$IPTABLES_BACKEND"} \
     --mount type=bind,src="$RESULTS/dird",dst=/opt/dird,readonly \
     "$NODE_IMAGE" >/dev/null || die "starting node $i failed"
 done
@@ -534,6 +680,10 @@ for i in $(seq 1 "$NODES"); do
     die "node $i's dockerd did not start"
   fi
   NODE_IP[$i]=$(net_ip "${NODE[$i]}")
+  if [ "$IPTABLES_BACKEND" = legacy ] && ! nexec "$i" iptables -V | grep -q legacy; then
+    docker logs -n 40 "${NODE[$i]}" 2>&1 | log_excerpt "Node $i's output:" 40
+    die "node $i does not use legacy iptables: $(nexec "$i" iptables -V 2>&1)"
+  fi
   printf 'node%s\t%s\t%s\n' "$i" "$(nexec "$i" uname -r)" "$(nexec "$i" iptables -V)" >>"$RESULTS/params.tsv"
   log "Node $i: ${NODE_IP[$i]}, kernel $(nexec "$i" uname -r), $(nexec "$i" iptables -V)"
 done
@@ -571,6 +721,8 @@ if [ -n "$INGRESS_MTU" ]; then
     die "recreating the ingress network failed"
 fi
 
+SERVICE_OPTS=()
+[ "$SYNCOOKIES" = 1 ] && SERVICE_OPTS+=(--sysctl net.ipv4.tcp_syncookies=2)
 log "Creating the service on nodes$(for i in $ALL_LIST; do [ "${IS_APP[$i]}" = 1 ] && printf ' %s' "$i"; done) ..."
 for i in $ALL_LIST; do
   nexec "$i" sh -c 'mkdir -p /run/dird-test && : >/run/dird-test/node' ||
@@ -585,6 +737,7 @@ mexec docker service create --detach --name http --mode global --publish publish
   --constraint node.labels.dird-test.app==1 \
   --env 'DIRD_TEST_NODE={{.Node.Hostname}}' --env 'DIRD_TEST_TASK={{.Task.Name}}' \
   --mount type=bind,src=/run/dird-test,dst=/run/dird-test,readonly \
+  "${SERVICE_OPTS[@]}" \
   --no-resolve-image "$SERVICE_IMAGE" >>"$LOG" 2>&1 || die "creating the service failed"
 # Print the service's tasks, with their errors, and succeed if a task runs on every application
 # node.
@@ -616,24 +769,76 @@ for i in $ALL_LIST; do node_meta "$i"; done
 log "Ingress subnet $INGRESS_SUBNET; ingress addresses:$(for i in $ALL_LIST; do printf ' node %s %s' "$i" "${SBOX_IP[$i]}"; done); load balancers: $LB_IPS"
 printf 'ingress_subnet\t%s\nlb_ips\t%s\n' "$INGRESS_SUBNET" "$LB_IPS" >>"$RESULTS/params.tsv"
 
-log "Starting the client ..."
-run_docker run -d "${LABELS[@]}" --name "$CLIENT" --network "$NET" --cap-add NET_ADMIN "$CLIENT_IMAGE" \
-  >/dev/null || die "starting the client failed"
-CLIENT_IP=$(net_ip "$CLIENT")
-if [ -n "$CLIENT_MTU" ]; then
-  run_docker exec "$CLIENT" ip link set eth0 mtu "$CLIENT_MTU" || die "setting the client's MTU failed"
+# The router: a container on the nodes' network, and the client: a network namespace in the
+# router container, joined to the router by a veth pair, with the address CLIENT_NET.2. The
+# router's routes to the client and to the nodes have the MTU OUTSIDE_MTU. Forwarding honours a
+# route's MTU, so the router refuses each larger packet with an ICMP "fragmentation needed"
+# message, as a hop on the outside path does, whether or not the sender used segmentation
+# offload. The client is not on a Docker network of its own, because Docker drops a packet that
+# is addressed to a container on one bridge network and arrives from another.
+CLIENT_NET=198.18.0
+start_router() {
+  local net_subnet if_n
+  log "Starting the router (route MTU $OUTSIDE_MTU) and the client behind it (MTU ${CLIENT_MTU:-$MTU}) ..."
+  run_docker run -d "${LABELS[@]}" --name "$ROUTER" --network "$NET" --cap-add NET_ADMIN --cap-add SYS_ADMIN \
+    --sysctl net.ipv4.ip_forward=1 "$CLIENT_IMAGE" >/dev/null || die "starting the router failed"
+  run_docker exec -d "$ROUTER" unshare -n sh -c 'echo $$ >/tmp/client.pid; exec sleep infinity' ||
+    die "starting the client's namespace failed"
+  wait_for "the client's namespace exists" 30 run_docker exec "$ROUTER" test -s /tmp/client.pid ||
+    die "the client's namespace did not start"
+  CLIENT_NS_PID=$(run_docker exec "$ROUTER" cat /tmp/client.pid)
+  ROUTER_NIP=$(net_ip "$ROUTER")
+  net_subnet=$(net_subnet "$NET")
+  if_n=$(run_docker exec "$ROUTER" ip -o -4 addr show | awk -v a="$ROUTER_NIP" '$4 ~ "^"a"/" {print $2}')
+  [ -n "$if_n" ] || die "finding the router's interface failed"
+  run_docker exec "$ROUTER" sh -ec "
+    ip link add vr mtu ${CLIENT_MTU:-$MTU} type veth peer name vc mtu ${CLIENT_MTU:-$MTU}
+    ip link set vc netns $CLIENT_NS_PID
+    ip addr add $CLIENT_NET.1/24 dev vr
+    ip link set vr up
+    ip route replace $CLIENT_NET.0/24 dev vr mtu $OUTSIDE_MTU
+    ip route replace $net_subnet dev $if_n mtu $OUTSIDE_MTU" || die "setting up the router failed"
+  CLIENT_IP=$CLIENT_NET.2
+  cexec sh -ec "
+    ip link set lo up
+    ip addr add $CLIENT_IP/24 dev vc
+    ip link set vc up
+    ip route add default via $CLIENT_NET.1" || die "setting up the client failed"
+  for i in $ALL_LIST; do
+    nexec "$i" ip route replace "$CLIENT_NET.0/24" via "$ROUTER_NIP" ||
+      die "routing node $i to the client failed"
+  done
+  { echo "### router"; run_docker exec "$ROUTER" ip route; echo "### client"; cexec ip route; } >>"$LOG" 2>&1
+  printf 'client_net\t%s\nrouter\t%s\n' "$CLIENT_NET.0/24" "$ROUTER_NIP" >>"$RESULTS/params.tsv"
+  if [ "$BLACKHOLE" = "1" ]; then
+    run_docker exec "$ROUTER" iptables -A OUTPUT -p icmp --icmp-type fragmentation-needed -j DROP ||
+      die "setting the router's ICMP blackhole failed"
+  fi
+}
+
+if [ -n "$OUTSIDE_MTU" ]; then
+  start_router
+else
+  log "Starting the client ..."
+  run_docker run -d "${LABELS[@]}" --name "$CLIENT" --network "$NET" --cap-add NET_ADMIN "$CLIENT_IMAGE" \
+    >/dev/null || die "starting the client failed"
+  CLIENT_IP=$(net_ip "$CLIENT")
+  if [ -n "$CLIENT_MTU" ]; then
+    cexec ip link set eth0 mtu "$CLIENT_MTU" || die "setting the client's MTU failed"
+  fi
+  if [ "$BLACKHOLE" = "1" ]; then
+    cexec iptables -A INPUT -p icmp --icmp-type fragmentation-needed -j DROP ||
+      die "setting the client's ICMP blackhole failed"
+  fi
 fi
-if [ "$BLACKHOLE" = "1" ]; then
-  run_docker exec "$CLIENT" iptables -A INPUT -p icmp --icmp-type fragmentation-needed -j DROP ||
-    die "setting the client's ICMP blackhole failed"
-fi
-run_docker exec "$CLIENT" sh -c "head -c $BYTES /dev/urandom >/tmp/payload" || die "making the payload failed"
+cexec sh -c "head -c $BYTES /dev/urandom >/tmp/payload" || die "making the payload failed"
 log "Client: $CLIENT_IP"
 
 define_rule_dumps
 
 log "Phase 1: without the daemon"
 check_addresses "without the daemon" ingress $ALL_LIST
+for i in $ALL_LIST; do log "without the daemon: through node $i, the SYN-ACK advertises MSS $(syn_ack_mss "$i")"; done
 
 log "Phase 2: starting the daemon on every node"
 DAEMON_STARTED=1
@@ -654,6 +859,10 @@ for i in $ALL_LIST; do
   fi
   check "the daemon's rules on node $i suit its roles" \
     nexec "$i" bash -c "$DAEMON_RULES_CHECK" _ "$LB_NODES" "${IS_LB[$i]}" "${IS_APP[$i]}"
+  if [ "${IS_APP[$i]}" = 1 ]; then
+    check "the policy routes on node $i cap their MTU where the task's ingress MTU exceeds its default route's" \
+      nexec "$i" sh -c "$ROUTE_CAP_CHECK" _ "$INGRESS_SUBNET"
+  fi
 done
 
 # check_other_nodes LABEL: through each node that is not a load balancer, check what a request
@@ -667,6 +876,8 @@ check_other_nodes() {
 log "Phase 3: with the daemon"
 check_addresses "with the daemon" client $LB_LIST
 check_other_nodes "with the daemon"
+check_mss "with the daemon" $LB_LIST
+log_other_mss "with the daemon"
 
 log "Phase 4: new tasks, configured from the daemon's container start events"
 declare -A BEFORE
@@ -691,6 +902,7 @@ check_other_nodes "with the daemon, new tasks"
 
 log "Phase 5: large transfers"
 check_transfers "with the daemon" $LB_LIST
+[ "$SYNCOOKIES" = 1 ] && check_syncookies
 
 log "Phase 6: uninstalling the daemon"
 for i in $ALL_LIST; do

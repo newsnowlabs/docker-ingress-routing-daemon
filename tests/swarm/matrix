@@ -5,15 +5,24 @@
 #
 # The images that --distro names, and their digests, are in tests/swarm/versions. --kernel names a
 # kernel that the pinned RunCVM bundles; without it, the node boots RunCVM's kernel for its
-# distribution.
+# distribution. --iptables legacy needs a distribution that ships iptables-legacy and a kernel
+# with the legacy iptables modules: Debian or Ubuntu, not Alpine, AlmaLinux 10 or Fedora.
 
 pr       --distro alpine:3.24 --nodes 3
 pr       --distro alpine:3.24 --nodes 1
 pr       --distro debian:trixie-slim --nodes 3 --mtu 9000 --ingress-mtu 9000
 pr       --distro debian:trixie-slim --nodes 4 --lb-nodes 2 --no-app-on-lb
+pr       --distro alpine:3.24 --nodes 3 --blackhole
+pr       --distro debian:trixie-slim --nodes 3 --mtu 9000 --ingress-mtu 9000 --outside-mtu 1500 --blackhole
+pr       --distro debian:trixie-slim --nodes 3 --blackhole --syncookies --iptables legacy
 nightly  --distro ubuntu:24.04 --nodes 3
 nightly  --distro almalinux:10 --nodes 3
 nightly  --distro fedora:45 --nodes 3
 nightly  --distro opensuse/leap:16.1 --nodes 3
 nightly  --distro ubuntu:24.04 --kernel debian --nodes 3
 nightly  --distro ubuntu:24.04 --nodes 4 --lb-nodes 2
+nightly  --distro ubuntu:24.04 --nodes 3 --blackhole --iptables legacy
+nightly  --distro almalinux:10 --nodes 3 --blackhole
+nightly  --distro fedora:45 --nodes 3 --blackhole --syncookies
+nightly  --distro opensuse/leap:16.1 --nodes 3 --blackhole
+nightly  --distro debian:trixie-slim --nodes 4 --lb-nodes 2 --no-app-on-lb --blackhole

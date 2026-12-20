@@ -36,18 +36,35 @@ tests/swarm/run --nodes 4 --lb-nodes 2 --no-app-on-lb
 
 On a node that is not a load-balancer node, the daemon adds no `ingress_sbox` rules. Docker's ingress mesh on that node still serves requests, but the service sees the node's own ingress address, not the client's address. The run checks this behaviour.
 
+### Path MTU, SYN cookies and iptables
+
+These options test how the daemon sets the MSS and the path MTU of the replies that a task sends:
+
+- `--blackhole` drops the ICMP "fragmentation needed" messages that path MTU discovery needs. Some firewalls drop these messages.
+- `--outside-mtu <n>` puts the client behind a router. The router's routes to the client and to the nodes have the MTU `<n>`. Use it with `--mtu 9000 --ingress-mtu 9000` to put a 1500-byte hop between a jumbo-frame client and the nodes.
+- `--syncookies` sets `net.ipv4.tcp_syncookies=2` in each task. Each task then answers every connection with a SYN cookie.
+- `--iptables legacy` selects the legacy `iptables` back end on each node, for `dockerd` and for the daemon. Use it only with a Debian or Ubuntu node image.
+
+For example:
+
+```sh
+tests/swarm/run --mtu 9000 --ingress-mtu 9000 --outside-mtu 1500 --blackhole
+```
+
+The client is a network namespace in the router container. The client is not on a Docker network of its own. Docker drops a packet that arrives from one bridge network for a container on another.
+
 ## What a run does
 
 The run builds three images: the node image, the service image and the client image. It keeps each image, tagged with a hash of its inputs, for later runs. Then the run:
 
 1. Starts a Docker network and the node VMs, and forms a swarm.
 2. Creates a global service, published on port 80 through the swarm's ingress. The service runs a task on each application node.
-3. Starts a client container on the nodes' network.
+3. Starts a client container on the nodes' network. With `--outside-mtu`, the run starts the router and the client behind it.
 4. Sends requests from the client through each node, without the daemon. The service sees addresses in the ingress subnet. The requests reach every task.
-5. Starts the daemon on each node with `--preexisting`, and checks the daemon's rules. Only a load-balancer node has `ingress_sbox` rules.
-6. Sends requests through each node. Through a load-balancer node, the service sees the client's own address. Through any other node, the service sees an address in the ingress subnet. The requests reach every task.
+5. Starts the daemon on each node with `--preexisting`, and checks the daemon's rules. Only a load-balancer node has `ingress_sbox` rules. If a task's ingress MTU is more than its default route MTU, each policy route of the task must have the default route MTU.
+6. Sends requests through each node. Through a load-balancer node, the service sees the client's own address. Through any other node, the service sees an address in the ingress subnet. The requests reach every task. Through each load-balancer node, the SYN-ACK must advertise an MSS that fits the path of the task's replies. This MSS is the lower of the task's ingress MTU and its default route MTU, less 40 bytes.
 7. Recreates the service's tasks. The daemon configures each new task from its container start event.
-8. Sends a large upload and a large download through each load-balancer node. The server's record and the client's record of each transfer have separate checks.
+8. Sends a large upload and a large download through each load-balancer node. The server's record and the client's record of each transfer have separate checks. With `--syncookies`, the run checks that each task accepted connections with SYN cookies.
 9. Runs the daemon with `--uninstall` on each node. The service again sees addresses in the ingress subnet.
 
 ## Replies and transfers
@@ -79,3 +96,10 @@ The exit status is 0 if all checks pass, 1 if a check fails, 2 if the harness ha
 `tests/swarm/versions` pins each component that the tests install: RunCVM, the Docker Engine on the host, the Docker static build in the nodes, and each image by digest. To use a newer version, change its line.
 
 `tests/swarm/matrix` lists the runs that CI makes. CI runs each line in a job of its own. `.github/workflows/ci.yml` describes when CI runs.
+
+To test the daemon of another branch, tag or commit, run the workflow by hand with the `daemon_ref` input. The run uses the tests of its own branch. For example, `daemon_ref` `main` shows which checks a change to the daemon makes pass. To test another daemon on a local host, give its file with `--daemon`:
+
+```sh
+git show main:docker-ingress-routing-daemon >/tmp/dird-main
+tests/swarm/run --blackhole --daemon /tmp/dird-main
+```
