@@ -32,7 +32,7 @@ For load-balancing nodes:
 
 1. Inhibit Docker Swarm's SNAT rule (for all traffic, or for specified TCP and UDP traffic, depending on command line arguments)
 2. Add a firewall rule that sets the TOS byte within outgoing IP packets, destined for a service container in the ingress network, to the node's `NODE_ID`. The `NODE_ID` is determined by the final byte of the node's IP within the ingress network.
-3. Installation kernel sysctl tweaks that improve IPVS performance in production (unless disabled)
+3. Installation of kernel sysctl tweaks that improve IPVS performance in production (unless disabled)
 
 For service container nodes:
 
@@ -45,7 +45,7 @@ For service container nodes:
 
 The daemon must be run on both load-balancer nodes and nodes running service containers, but the ingress network IPs of all nodes intended to be used as load-balancers must be specified using `--ingress-gateway-ips` as a launch-time argument.
 
-N.B. Following production testing, for performance reasons the daemon also performs the following configuration within the ingress network namespace:
+N.B. For performance reasons, the daemon also performs the following configuration within the ingress network namespace:
 
 1. Sets `net.ipv4.vs.conn_reuse_mode=0`, `net.ipv4.vs.expire_nodest_conn=1` and `net.ipv4.vs.expire_quiescent_template=1`
 2. Sets any further (or different) sysctl settings as specified on the node filesystem in `/etc/sysctl.d/conntrack.conf` and in `/etc/sysctl.d/ipvs.conf`
@@ -92,10 +92,10 @@ For detailed daemon usage, run:
 # ./docker-ingress-routing-daemon
 Usage: ./docker-ingress-routing-daemon [--install [OPTIONS] | --uninstall | --help]
 
-           --services <services>  - service names to whitelist (i.e. disable masquerading for)
+           --services <services>  - configure only the containers of these services (default: all)
          --tcp-ports <tcp-ports>  - TCP ports to whitelist (i.e. disable masquerading for)
          --udp-ports <udp-ports>  - UDP ports to whitelist (i.e. disable masquerading for)
-     --ingress-gateway-ips <ips>  - specify load-balance ingress IPs
+     --ingress-gateway-ips <ips>  - specify load-balancer ingress IPs
                    --preexisting  - optionally install rules where needed
                                     on preexisting containers (recommended)
                                     
@@ -103,8 +103,8 @@ Usage: ./docker-ingress-routing-daemon [--install [OPTIONS] | --uninstall | --he
                    --indexed-ids  - use sequential ids for load balancers
                                     (forced where ingress subnet larger than /24)
                                     
-                 --iptables-wait  - pass '--iptables-wait' option to iptables
-     --iptables-wait-seconds <n>  - pass '--iptables-wait <n>' option to iptables
+                 --iptables-wait  - pass '--wait' option to iptables
+     --iptables-wait-seconds <n>  - pass '--wait <n>' option to iptables
 
     (services, ports and IPs may be comma or space-separated or may be specified
      multiple times)
@@ -170,7 +170,7 @@ The docker-ingress-routing-daemon is used in production on the website https://w
 
 We run the daemon on all 10 nodes of our swarm, of which currently only two serve as load balancers for incoming web traffic. The two load-balancer nodes direct traffic to service containers running on the remaining nodes.
 
-Using the daemon, we have been able to avoid significant changes to our tech stack, which used to run native IPVS load-balancing, or to our application's internals (which relied upon identifying the requesting client's IP address for geolocation and security purposes).
+Using the daemon, we have been able to avoid significant changes to our tech stack, which runs native IPVS load-balancing, or to our application's internals (which rely upon identifying the requesting client's IP address for geolocation and security purposes).
 
 ## Limitations
 
@@ -180,4 +180,4 @@ As the implementation requires every container be installed with one policy rout
 
 ## Scope for native Docker integration
 
-I’m not familiar with the Docker codebase, but I can’t see anything that `docker-ingress-routing-daemon` does that couldn’t, in principle, be implemented by Docker natively, but I'll leave that for the Docker team to consider, or as an exercise for someone familiar with the Docker code.
+I'm not familiar with the Docker codebase, but I can't see anything that `docker-ingress-routing-daemon` does that couldn't, in principle, be implemented by Docker natively, but I'll leave that for the Docker team to consider, or as an exercise for someone familiar with the Docker code.

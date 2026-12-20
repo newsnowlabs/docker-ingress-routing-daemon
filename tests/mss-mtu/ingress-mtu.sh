@@ -8,9 +8,9 @@
 #
 # Usage: ingress-mtu.sh <mtu|default> [...]
 #
-#   RESTART_DOCKERD=1 - restart dockerd (as a background process) if ingress network removal remains pending;
-#                       observed with Docker 29.8.2, where 'docker network rm ingress' could leave the network
-#                       listed but reported as 'not found' until dockerd was restarted.
+#   RESTART_DOCKERD=1 - restart dockerd (as a background process) if ingress network removal remains pending.
+#                       Docker 29.8.2 can leave the network listed after 'docker network rm ingress', but
+#                       report it as 'not found', until dockerd restarts.
 
 remove_ingress() {
   docker network rm ingress <<<y >/dev/null 2>&1

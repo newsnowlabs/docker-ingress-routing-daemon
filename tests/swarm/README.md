@@ -51,7 +51,7 @@ For example:
 tests/swarm/run --mtu 9000 --ingress-mtu 9000 --outside-mtu 1500 --blackhole
 ```
 
-The client is a network namespace in the router container. The client is not on a Docker network of its own. Docker drops a packet that arrives from one bridge network for a container on another.
+With `--outside-mtu`, the client is a network namespace in the router container. The client is not on a Docker network of its own. Docker drops a packet that arrives from one bridge network for a container on another.
 
 ## What a run does
 
@@ -62,7 +62,7 @@ The run builds three images: the node image, the service image and the client im
 3. Starts a client container on the nodes' network. With `--outside-mtu`, the run starts the router and the client behind it.
 4. Sends requests from the client through each node, without the daemon. The service sees addresses in the ingress subnet. The requests reach every task.
 5. Starts the daemon on each node with `--preexisting`, and checks the daemon's rules. Only a load-balancer node has `ingress_sbox` rules. If a task's ingress MTU is more than its default route MTU, each policy route of the task must have the default route MTU.
-6. Sends requests through each node. Through a load-balancer node, the service sees the client's own address. Through any other node, the service sees an address in the ingress subnet. The requests reach every task. Through each load-balancer node, the SYN-ACK must advertise an MSS that fits the path of the task's replies. This MSS is the lower of the task's ingress MTU and its default route MTU, less 40 bytes.
+6. Sends requests through each node. Through a load-balancer node, the service sees the client's own address. Through any other node, the service sees the node's own ingress address. The requests reach every task. Through each load-balancer node, the SYN-ACK must advertise an MSS that fits the path of the task's replies. This MSS is the lower of the task's ingress MTU and its default route MTU, less 40 bytes.
 7. Recreates the service's tasks. The daemon configures each new task from its container start event.
 8. Sends a large upload and a large download through each load-balancer node. The server's record and the client's record of each transfer have separate checks. With `--syncookies`, the run checks that each task accepted connections with SYN cookies.
 9. Runs the daemon with `--uninstall` on each node. The service again sees addresses in the ingress subnet.
