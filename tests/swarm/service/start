@@ -1,0 +1,13 @@
+#!/bin/sh
+# Start the service's UDP responders, then BusyBox httpd on TCP port 80 in the foreground.
+#
+# UDP port 5000: one socat per IPv4 address of the container except loopback, each bound to its
+# address, as a UDP server that answers from the address a request arrived on must be. A reply
+# then leaves from the task's ingress address, so that it matches the request's connection.
+# UDP port 5001: one socat bound to the wildcard address. The kernel chooses each reply's source
+# address from the route to the client.
+for a in $(ip -4 -o addr show | awk '$2 != "lo" { sub(/\/.*/, "", $4); print $4 }'); do
+  socat UDP4-RECVFROM:5000,bind="$a",fork SYSTEM:/www/udp-reply &
+done
+socat UDP4-RECVFROM:5001,fork SYSTEM:/www/udp-reply &
+exec busybox-extras httpd -f -p 80 -h /www

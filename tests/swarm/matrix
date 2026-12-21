@@ -15,6 +15,9 @@ pr       --distro debian:trixie-slim --nodes 4 --lb-nodes 2 --no-app-on-lb
 pr       --distro alpine:3.24 --nodes 3 --blackhole
 pr       --distro debian:trixie-slim --nodes 3 --mtu 9000 --ingress-mtu 9000 --outside-mtu 1500 --blackhole
 pr       --distro debian:trixie-slim --nodes 3 --blackhole --syncookies --iptables legacy
+pr       --distro alpine:3.24 --nodes 3 --filter services --iptables-wait
+pr       --distro debian:trixie-slim --nodes 3 --filter ports
+pr       --distro alpine:3.24 --nodes 4 --lb-nodes 2 --no-performance --indexed-ids
 nightly  --distro ubuntu:24.04 --nodes 3
 nightly  --distro almalinux:10 --nodes 3
 nightly  --distro fedora:45 --nodes 3

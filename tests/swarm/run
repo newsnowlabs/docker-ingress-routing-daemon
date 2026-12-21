@@ -28,6 +28,12 @@
 #                         checkout)
 #   --lb-nodes <n>        nodes 1 to n are the load balancers: the daemon on every node gets
 #                         only their ingress addresses (default: every node)
+#   --filter services     run the daemon with --services http --tcp-ports 80 --udp-ports 5353,
+#                         and add a second service, other, that the options do not name
+#   --filter ports        run the daemon with --tcp-ports 80 only, and add the service other
+#   --no-performance      run the daemon with --no-performance
+#   --indexed-ids         run the daemon with --indexed-ids
+#   --iptables-wait       run the daemon with --iptables-wait (default: --iptables-wait-seconds 5)
 #   --no-app-on-lb        run the service's tasks only on the nodes that are not load balancers
 #   --requests <n>        requests through each node in each check (default 12)
 #   --results <dir>       where to write the run's log, checks and failure dump
@@ -46,6 +52,14 @@
 #   4. recreates the service's tasks, and checks again (the daemon's container start events);
 #   5. checks large uploads and downloads through every load-balancer node;
 #   6. runs the daemon with --uninstall, and checks that masquerading resumes.
+#
+# Each check of the addresses the service sees runs over each of the service's published ports:
+#   TCP 80     HTTP;
+#   UDP 5353   a UDP responder bound to each address of the container (target port 5000);
+#   UDP 5354   a UDP responder bound to the wildcard address (target port 5001);
+#   TCP 8080   with --filter only: the service other, which the daemon's options do not name.
+# Through a load-balancer node, the service sees the client's own address on each port that the
+# daemon's options cover, and the node's own ingress address on any other port.
 #
 # Exit status: 0 if every check passed; 1 if any failed; 2 on an error in the harness itself;
 # 77 if this host cannot run the test (no KVM or no RunCVM runtime).
@@ -68,6 +82,10 @@ IPTABLES_BACKEND=
 DAEMON=
 LB_NODES=
 APP_ON_LB=1
+FILTER=
+NO_PERFORMANCE=0
+INDEXED_IDS=0
+IPTABLES_WAIT=0
 REQUESTS=12
 RUNTIME=${RUNTIME:-runcvm}
 NODE_MEMORY=${NODE_MEMORY:-1g}
@@ -88,6 +106,10 @@ while [ $# -gt 0 ]; do
     --daemon) DAEMON="$2"; shift 2 ;;
     --lb-nodes) LB_NODES="$2"; shift 2 ;;
     --no-app-on-lb) APP_ON_LB=0; shift ;;
+    --filter) FILTER="$2"; shift 2 ;;
+    --no-performance) NO_PERFORMANCE=1; shift ;;
+    --indexed-ids) INDEXED_IDS=1; shift ;;
+    --iptables-wait) IPTABLES_WAIT=1; shift ;;
     --requests) REQUESTS="$2"; shift 2 ;;
     --results) RESULTS="$2"; shift 2 ;;
     --keep) KEEP=1; shift ;;
@@ -113,6 +135,48 @@ DAEMON=${DAEMON:-$REPO/docker-ingress-routing-daemon}
 
 [ -f "$DAEMON" ] || die "no daemon at $DAEMON"
 case "$IPTABLES_BACKEND" in ''|legacy) ;; *) die "--iptables takes only 'legacy'" ;; esac
+case "$FILTER" in ''|services|ports) ;; *) die "--filter takes 'services' or 'ports'" ;; esac
+
+# The service's published ports, and the daemon's options other than its --ingress-gateway-ips.
+UDP_PORT=5353 UDP_ANY_PORT=5354 OTHER_PORT=8080
+DAEMON_OPTS=(--install --preexisting)
+if [ "$IPTABLES_WAIT" = 1 ]; then DAEMON_OPTS+=(--iptables-wait); else DAEMON_OPTS+=(--iptables-wait-seconds 5); fi
+case "$FILTER" in
+  services) DAEMON_OPTS+=(--services http --tcp-ports 80 --udp-ports "$UDP_PORT") ;;
+  ports) DAEMON_OPTS+=(--tcp-ports 80) ;;
+esac
+[ "$NO_PERFORMANCE" = 1 ] && DAEMON_OPTS+=(--no-performance)
+[ "$INDEXED_IDS" = 1 ] && DAEMON_OPTS+=(--indexed-ids)
+
+# The kinds of request each check of addresses sends: see the usage above.
+KINDS="tcp udp udp-any"
+[ -n "$FILTER" ] && KINDS+=" other"
+
+# kind_label KIND: print the protocol and port of a kind of request, for the checks' labels.
+kind_label() {
+  case "$1" in
+    tcp) echo "TCP 80" ;;
+    udp) echo "UDP $UDP_PORT, bound responder" ;;
+    udp-any) echo "UDP $UDP_ANY_PORT, wildcard responder" ;;
+    other) echo "TCP $OTHER_PORT, service other" ;;
+  esac
+}
+
+# kind_covered KIND: succeed if the daemon's options cover a kind of request, so that, through a
+# load-balancer node, the service sees the client's own address.
+kind_covered() {
+  case "$FILTER:$1" in
+    :tcp|:udp|:udp-any) return 0 ;;
+    services:tcp|services:udp|ports:tcp) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# kind_configured KIND: succeed if the daemon configures the containers of the service that
+# answers a kind of request.
+kind_configured() {
+  [ "$1" != other ] || [ "$FILTER" != services ]
+}
 
 # The roles of the nodes. Nodes 1 to LB_NODES are load balancers. An application node runs a task
 # of the service: every node that is not a load balancer and, unless --no-app-on-lb, every
@@ -240,19 +304,32 @@ field() {
     <<<"$2"
 }
 
-# requests I: send REQUESTS requests to node I's address, through the swarm's ingress, and print
-# one line per request: the key=value fields of the answering task's reply (see
-# tests/swarm/service/lib/meta.sh), or "error <curl exit status>".
+# requests I KIND: send REQUESTS requests of a kind (see kind_label) to node I's address, through
+# the swarm's ingress, and print one line per request: the key=value fields of the answering
+# task's reply (see tests/swarm/service/lib/meta.sh), or "error <reason>". After three errors in
+# a row, it sends no more requests, so that a port that does not answer does not cost a timeout
+# per request.
 requests() {
-  local i="$1" ip n out rc
+  local i="$1" kind="$2" ip n out rc errors=0
   ip=${NODE_IP[$i]}
   for n in $(seq 1 "$REQUESTS"); do
     rc=0
-    out=$(cexec curl -fsS --max-time 10 "http://$ip/cgi-bin/whoami" 2>&1) || rc=$?
+    case "$kind" in
+      tcp) out=$(cexec curl -fsS --max-time 10 "http://$ip/cgi-bin/whoami" 2>&1) || rc=$? ;;
+      other) out=$(cexec curl -fsS --max-time 10 "http://$ip:$OTHER_PORT/cgi-bin/whoami" 2>&1) || rc=$? ;;
+      udp|udp-any)
+        out=$(cexec sh -c 'printf "q\n" | socat -T 3 -t 3 - "UDP4:$1:$2"' _ "$ip" \
+          "$([ "$kind" = udp ] && echo "$UDP_PORT" || echo "$UDP_ANY_PORT")" 2>&1) || rc=$?
+        [ $rc -ne 0 ] || [ -n "$out" ] || { rc=1; out="no reply within 3s"; }
+        ;;
+    esac
     if [ $rc -eq 0 ]; then
+      errors=0
       echo "${out//::ffff:/}"
     else
-      echo "error $rc"
+      errors=$((errors + 1))
+      echo "error $rc: $out" | head -n 1
+      [ $errors -lt 3 ] || break
     fi
   done
 }
@@ -261,10 +338,10 @@ requests() {
 # starts, "running" while it runs, and "stopped" after it stops.
 DAEMON_STATE=none
 
-# check_meta LINE: print a reason if a reply's metadata does not match the roles of the node that
-# answered and the daemon's state.
+# check_meta LINE KIND: print a reason if a reply's metadata does not match the roles of the node
+# that answered and the daemon's state.
 check_meta() {
-  local line="$1" node j lbs want
+  local line="$1" kind="$2" node j lbs want
   node=$(field node "$line"); j=${node#node}
   [ -n "${IS_APP[$j]}" ] || { echo "the answering task's node is '$node'"; return; }
   [ "${IS_APP[$j]}" = 1 ] || echo "node $j answered, but should run no task"
@@ -281,6 +358,7 @@ check_meta() {
         echo "node $j: node_is_lb $(field node_is_lb "$line"), expected ${IS_LB[$j]}"
       lbs=$(field dird_lbs "$line" | tr ',' '\n' | sort | paste -sd,)
       want=$(tr ',' '\n' <<<"$LB_IPS" | sort | paste -sd,)
+      kind_configured "$kind" || want=none
       [ "$lbs" = "$want" ] || echo "node $j: dird_lbs $lbs, expected $want"
       ;;
     stopped)
@@ -289,26 +367,28 @@ check_meta() {
   esac
 }
 
-# check_addresses LABEL MODE NODE...: through each node given, check the client address the
-# service sees.
+# check_addresses LABEL KIND MODE NODE...: through each node given, check the client address the
+# service sees for a kind of request (see kind_label).
 # MODE client: every request's remote_addr is the client's own address.
 # MODE ingress: every request's remote_addr is in the ingress subnet (Docker's masquerading).
 # MODE entry: every request's remote_addr is the ingress address of the node it went through,
 # which masquerades it.
 # Also check that, with more than one application node, each node's requests reach every task.
 check_addresses() {
-  local label="$1" mode="$2" i lines addrs bad hosts
-  shift 2
+  local label kind="$2" mode="$3" i lines addrs bad hosts
+  label="$1 ($(kind_label "$2"))"
+  shift 3
   for i in "$@"; do
-    lines=$(requests "$i")
-    printf '%s\n' "$lines" | sed "s/^/through node$i: /" >>"$LOG"
+    lines=$(requests "$i" "$kind")
+    printf '%s\n' "$lines" | sed "s/^/through node$i, $kind: /" >>"$LOG"
     if grep -q '^error' <<<"$lines"; then
       record FAIL "$label: requests through node $i succeed"
       printf '%s\n' "$lines" | log_excerpt "  replies:" 40
+      dump_node_rules_$i 2>&1 | log_excerpt "  node $i's rules:" 40
       continue
     fi
     bad=$(while read -r line; do
-      reason=$(check_meta "$line")
+      reason=$(check_meta "$line" "$kind")
       [ -z "$reason" ] || printf '%s\n    reply: %s\n' "$reason" "$line"
     done <<<"$lines")
     check_eq "$label: through node $i, each reply's metadata matches its node's roles and the daemon's state" \
@@ -334,6 +414,31 @@ check_addresses() {
       hosts=$(while read -r line; do field hostname "$line"; done <<<"$lines" | sort -u | wc -l)
       check_eq "$label: requests through node $i reach all $APP_COUNT tasks" "$APP_COUNT" "$hosts"
     fi
+  done
+}
+
+# check_traffic LABEL STATE NODE...: check the addresses the service sees, for every kind of
+# request, through each node given. STATE masq: the service sees ingress addresses. STATE dird: it
+# sees the client's own address through a load-balancer node, on the ports that the daemon's
+# options cover, and otherwise the ingress address of the node the request went through.
+check_traffic() {
+  local label="$1" state="$2" kind lbs others i
+  shift 2
+  for kind in $KINDS; do
+    if [ "$state" = masq ]; then
+      check_addresses "$label" "$kind" ingress "$@"
+      continue
+    fi
+    lbs='' others=''
+    for i in "$@"; do if [ "${IS_LB[$i]}" = 1 ]; then lbs+=" $i"; else others+=" $i"; fi; done
+    if [ -n "$lbs" ]; then
+      if kind_covered "$kind"; then
+        check_addresses "$label" "$kind" client $lbs
+      else
+        check_addresses "$label, a port the daemon's options do not cover" "$kind" entry $lbs
+      fi
+    fi
+    [ -z "$others" ] || check_addresses "$label, not a load balancer" "$kind" entry $others
   done
 }
 
@@ -392,26 +497,30 @@ check_transfers() {
 # The daemon
 
 # A script, run in a node, that prints the daemon's rules: those of the ingress_sbox namespace,
-# then, for each of the service's task containers, its mangle table, policy rules and routes.
+# then, for each task container of every service, its mangle and nat tables, policy rules and
+# routes, and, if the variable CLIENT_IP is set, its route to the client.
+# shellcheck disable=SC2034 # used by the functions that define_rule_dumps defines
 RULES_SCRIPT='
 sbox=/var/run/docker/netns/ingress_sbox
 echo "== ingress_sbox: nat POSTROUTING, mangle POSTROUTING, raw PREROUTING"
 nsenter --net=$sbox iptables -t nat -S POSTROUTING
 nsenter --net=$sbox iptables -t mangle -S POSTROUTING
 nsenter --net=$sbox iptables -t raw -S PREROUTING
-for id in $(docker ps -q --filter label=com.docker.swarm.service.name=http); do
+for id in $(docker ps -q --filter label=com.docker.swarm.service.name); do
   pid=$(docker inspect --format "{{.State.Pid}}" $id)
-  echo "== task container $id (pid $pid): mangle, rules, routes"
+  echo "== task container $id (pid $pid): mangle, nat, rules, routes, the route to the client"
   nsenter -n -t $pid iptables -t mangle -S
+  nsenter -n -t $pid iptables -t nat -S
   nsenter -n -t $pid ip rule
   nsenter -n -t $pid ip route show table all | grep -v "^local\|^broadcast\|^multicast"
+  [ -z "$CLIENT_IP" ] || nsenter -n -t $pid ip route get "$CLIENT_IP"
 done
 '
 
 define_rule_dumps() {
   local i
   for i in $(seq 1 "$NODES"); do
-    eval "dump_node_rules_$i() { nexec $i bash -c \"\$RULES_SCRIPT\"; }"
+    eval "dump_node_rules_$i() { nexec $i env CLIENT_IP=\"\$CLIENT_IP\" bash -c \"\$RULES_SCRIPT\"; }"
   done
 }
 
@@ -447,8 +556,8 @@ start_daemon() {
   local i="$1"
   nexec "$i" sh -c 'cp /opt/dird/docker-ingress-routing-daemon /usr/local/sbin/ && touch /var/log/dird.log'
   run_docker exec -d "${NODE[$i]}" bash -c \
-    'echo $$ >/run/dird-test/daemon.pid; exec /usr/local/sbin/docker-ingress-routing-daemon --install --preexisting --iptables-wait-seconds 5 --ingress-gateway-ips "$1" >>/var/log/dird.log 2>&1' \
-    _ "$LB_IPS"
+    'echo $$ >/run/dird-test/daemon.pid; lbs=$1; shift; exec /usr/local/sbin/docker-ingress-routing-daemon "$@" --ingress-gateway-ips "$lbs" >>/var/log/dird.log 2>&1' \
+    _ "$LB_IPS" "${DAEMON_OPTS[@]}"
 }
 
 # A check, run in a node, that the daemon's rules are as the node's roles require: the
@@ -479,6 +588,64 @@ else
   [ $n -eq 0 ] || { echo "$n task containers on a node that should run none"; exit 1; }
 fi
 '
+
+# A script, run in a node, that prints a summary of the daemon's rules in ingress_sbox, as
+# "nat=<ports> tos=<ports> notrack=<ports>": for each of the three, the protocol and ports that its
+# rules match, as <protocol>:<ports> ("all" for a rule that matches every protocol), sorted.
+SBOX_SUMMARY_SCRIPT='
+sbox=/var/run/docker/netns/ingress_sbox
+summary() {
+  while read -r line; do
+    p=$(echo "$line" | sed -n "s/.* -p \([a-z]*\) .*/\1/p")
+    d=$(echo "$line" | sed -n "s/.* --dports \([^ ]*\).*/\1/p")
+    if [ -n "$p" ]; then echo "$p:$d"; else echo all; fi
+  done | sort | paste -sd, -
+}
+nat=$(nsenter --net=$sbox iptables -t nat -S POSTROUTING | grep -- "-m ipvs --ipvs -j ACCEPT" | summary)
+tos=$(nsenter --net=$sbox iptables -t mangle -S POSTROUTING | grep -- "-j TOS --set-tos" | summary)
+notrack=$(nsenter --net=$sbox iptables -t raw -S PREROUTING | grep -- "-j CT --notrack" | summary)
+echo "nat=$nat tos=$tos notrack=$notrack"
+'
+
+# sbox_summary_want: print the summary of SBOX_SUMMARY_SCRIPT that the daemon's options require.
+sbox_summary_want() {
+  local s
+  case "$FILTER" in
+    '') s=all ;;
+    services) s="tcp:80,udp:$UDP_PORT" ;;
+    ports) s="tcp:80" ;;
+  esac
+  echo "nat=$s tos=$s notrack=$s"
+}
+
+# A script, run in a node, that prints the routing tables that the fwmark policy rules of each
+# container of a service select, one line per container, sorted. Argument: the service.
+TABLES_SCRIPT='
+for id in $(docker ps -q --filter label=com.docker.swarm.service.name=$1); do
+  pid=$(docker inspect --format "{{.State.Pid}}" $id)
+  nsenter -n -t $pid ip rule | sed -n "s/.* fwmark \([^ ]*\) lookup \([^ ]*\).*/\1:\2/p" | sort | paste -sd, -
+done
+'
+
+# tables_want: print, for one container, the fwmark:table pairs that the daemon's policy rules
+# require: with --indexed-ids, 1 to the number of load balancers; otherwise, the last byte of
+# each load balancer's ingress address. The fwmark is the table's number, in hexadecimal.
+tables_want() {
+  local ids
+  if [ "$INDEXED_IDS" = 1 ]; then
+    ids=$(seq 1 "$LB_NODES")
+  else
+    ids=$(tr ',' '\n' <<<"$LB_IPS" | cut -d. -f4)
+  fi
+  for n in $ids; do printf '0x%x:%s\n' "$n" "$n"; done | sort | paste -sd, -
+}
+
+# The ingress_sbox IPVS sysctls that the daemon sets unless --no-performance.
+IPVS_SYSCTLS="net.ipv4.vs.conn_reuse_mode net.ipv4.vs.expire_nodest_conn net.ipv4.vs.expire_quiescent_template"
+ipvs_sysctls() {
+  # shellcheck disable=SC2086
+  nexec "$1" nsenter --net=/var/run/docker/netns/ingress_sbox sysctl -n $IPVS_SYSCTLS | paste -sd' ' -
+}
 
 DAEMON_RULES_ABSENT='
 sbox=/var/run/docker/netns/ingress_sbox
@@ -605,16 +772,17 @@ failure_dump() {
       echo "### node-init output (docker logs)"; docker logs "${NODE[$i]}" 2>&1 | tail -n 100
       echo "### swarm nodes"; nexec "$i" docker node ls
       echo "### service tasks"; nexec "$i" docker service ps http --no-trunc
+      [ -z "$FILTER" ] || nexec "$i" docker service ps other --no-trunc
       echo "### node metadata (/run/dird-test/node)"; nexec "$i" cat /run/dird-test/node
       echo "### daemon log"; nexec "$i" cat /var/log/dird.log
-      echo "### rules"; nexec "$i" bash -c "$RULES_SCRIPT"
+      echo "### rules"; dump_node_rules_$i
       echo "### ingress_sbox IPVS table"; nexec "$i" nsenter --net=/var/run/docker/netns/ingress_sbox cat /proc/net/ip_vs
       echo "### dockerd log (last 200 lines)"; nexec "$i" tail -n 200 /var/log/dockerd.log
     } >"$f" 2>&1
     if [ "$DAEMON_STARTED" = "1" ]; then
       log_excerpt "Node $i: daemon log (full dump: $f):" 25 < <(nexec "$i" cat /var/log/dird.log 2>&1)
     fi
-    log_excerpt "Node $i: rules (full dump: $f):" 40 < <(nexec "$i" bash -c "$RULES_SCRIPT" 2>&1)
+    log_excerpt "Node $i: rules (full dump: $f):" 40 < <(dump_node_rules_$i 2>&1)
   done
   { echo "### client"; cexec ip addr; cexec ip route
     cexec iptables -S; } >"$dir/client.txt" 2>&1
@@ -633,12 +801,13 @@ failure_dump() {
 docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q "\"$RUNTIME\"" ||
   skip "Docker has no '$RUNTIME' runtime: install RunCVM"
 
-log "Run $RUN_ID: distro $DISTRO, kernel ${KERNEL:-the RunCVM default}, $NODES nodes ($LB_NODES load balancers, tasks on load balancers: $([ "$APP_ON_LB" = 1 ] && echo yes || echo no)), MTU $MTU, ingress MTU option ${INGRESS_MTU:-unset}, client MTU ${CLIENT_MTU:-$MTU}, outside MTU ${OUTSIDE_MTU:-none}, blackhole $BLACKHOLE, SYN cookies $SYNCOOKIES, iptables ${IPTABLES_BACKEND:-default}"
+log "Run $RUN_ID: distro $DISTRO, kernel ${KERNEL:-the RunCVM default}, $NODES nodes ($LB_NODES load balancers, tasks on load balancers: $([ "$APP_ON_LB" = 1 ] && echo yes || echo no)), MTU $MTU, ingress MTU option ${INGRESS_MTU:-unset}, client MTU ${CLIENT_MTU:-$MTU}, outside MTU ${OUTSIDE_MTU:-none}, blackhole $BLACKHOLE, SYN cookies $SYNCOOKIES, iptables ${IPTABLES_BACKEND:-default}; daemon options: ${DAEMON_OPTS[*]}"
 {
   printf 'distro\t%s\nkernel_option\t%s\nnodes\t%s\nmtu\t%s\ningress_mtu\t%s\nclient_mtu\t%s\nblackhole\t%s\n' \
     "$DISTRO" "$KERNEL" "$NODES" "$MTU" "$INGRESS_MTU" "$CLIENT_MTU" "$BLACKHOLE"
   printf 'lb_nodes\t%s\napp_on_lb\t%s\n' "$LB_NODES" "$APP_ON_LB"
   printf 'outside_mtu\t%s\nsyncookies\t%s\niptables\t%s\n' "$OUTSIDE_MTU" "$SYNCOOKIES" "$IPTABLES_BACKEND"
+  printf 'filter\t%s\ndaemon_opts\t%s\n' "$FILTER" "${DAEMON_OPTS[*]}"
   printf 'runcvm\t%s\n' "$(cat /opt/runcvm/VERSION 2>/dev/null)"
   printf 'host_docker\t%s\n' "$(docker version --format '{{.Server.Version}}')"
   printf 'dird\t%s %s\n' "$(sed -n 's/^VERSION=//p' "$DAEMON")" "$(sha256sum <"$DAEMON" | cut -c1-12)"
@@ -735,6 +904,8 @@ for i in $ALL_LIST; do
     die "labelling node $i as an application node failed"
 done
 mexec docker service create --detach --name http --mode global --publish published=80,target=80 \
+  --publish published=$UDP_PORT,target=5000,protocol=udp \
+  --publish published=$UDP_ANY_PORT,target=5001,protocol=udp \
   --constraint node.labels.dird-test.app==1 \
   --env 'DIRD_TEST_NODE={{.Node.Hostname}}' --env 'DIRD_TEST_TASK={{.Task.Name}}' \
   --mount type=bind,src=/run/dird-test,dst=/run/dird-test,readonly \
@@ -751,6 +922,23 @@ service_running() {
 }
 wait_for "the service runs a task on every application node" 180 service_running ||
   die "the service did not start"
+if [ -n "$FILTER" ]; then
+  mexec docker service create --detach --name other --mode global \
+    --publish published=$OTHER_PORT,target=80 \
+    --constraint node.labels.dird-test.app==1 \
+    --env 'DIRD_TEST_NODE={{.Node.Hostname}}' --env 'DIRD_TEST_TASK={{.Task.Name}}' \
+    --mount type=bind,src=/run/dird-test,dst=/run/dird-test,readonly \
+    --no-resolve-image "$SERVICE_IMAGE" >>"$LOG" 2>&1 || die "creating the service other failed"
+  other_running() {
+    local out
+    out=$(mexec docker service ps other --no-trunc --format '{{.Node}} {{.DesiredState}} {{.CurrentState}} {{.Error}}') ||
+      return 1
+    echo "$out"
+    [ "$(grep -c ' Running Running ' <<<"$out")" -eq "$APP_COUNT" ]
+  }
+  wait_for "the service other runs a task on every application node" 180 other_running ||
+    die "the service other did not start"
+fi
 
 INGRESS_SUBNET=$(mexec docker network inspect ingress --format '{{(index .IPAM.Config 0).Subnet}}')
 LB_IPS=
@@ -838,7 +1026,12 @@ log "Client: $CLIENT_IP"
 define_rule_dumps
 
 log "Phase 1: without the daemon"
-check_addresses "without the daemon" ingress $ALL_LIST
+check_traffic "without the daemon" masq $ALL_LIST
+declare -A SYSCTLS_BEFORE
+for i in $ALL_LIST; do
+  SYSCTLS_BEFORE[$i]=$(ipvs_sysctls "$i")
+  log "without the daemon: node $i's ingress_sbox IPVS sysctls ($IPVS_SYSCTLS): ${SYSCTLS_BEFORE[$i]}"
+done
 for i in $ALL_LIST; do log "without the daemon: through node $i, the SYN-ACK advertises MSS $(syn_ack_mss "$i")"; done
 
 log "Phase 2: starting the daemon on every node"
@@ -848,35 +1041,56 @@ for i in $ALL_LIST; do
   wait_for "node $i's daemon runs" 30 node_meta "$i" || die "the daemon did not start on node $i"
 done
 DAEMON_STATE=running
-daemon_configured() { [ "$(configured_count "$1")" -ge 1 ]; }
+# The number of containers the daemon on an application node configures at its start: the task of
+# http and, with --filter ports, the task of other.
+CONFIGURED_AT_START=1
+[ -n "$FILTER" ] && kind_configured other && CONFIGURED_AT_START=2
+daemon_configured() { [ "$(configured_count "$1")" -ge "$CONFIGURED_AT_START" ]; }
 for i in $ALL_LIST; do
   if [ "${IS_APP[$i]}" = 0 ]; then
     :
-  elif wait_for "node $i's daemon configures its existing task" 60 daemon_configured "$i"; then
-    record PASS "the daemon on node $i configures the task that was running when it started"
+  elif wait_for "node $i's daemon configures its existing tasks" 60 daemon_configured "$i"; then
+    record PASS "the daemon on node $i configures the $CONFIGURED_AT_START task(s) that were running when it started"
   else
-    record FAIL "the daemon on node $i configures the task that was running when it started"
+    record FAIL "the daemon on node $i configures the $CONFIGURED_AT_START task(s) that were running when it started"
     nexec "$i" cat /var/log/dird.log 2>&1 | log_excerpt "  node $i's daemon log:" 30
   fi
   check "the daemon's rules on node $i suit its roles" \
     nexec "$i" bash -c "$DAEMON_RULES_CHECK" _ "$LB_NODES" "${IS_LB[$i]}" "${IS_APP[$i]}"
+  if [ "${IS_LB[$i]}" = 1 ]; then
+    check_eq "the daemon's ingress_sbox rules on node $i match only the ports its options cover" \
+      "$(sbox_summary_want)" "$(nexec "$i" bash -c "$SBOX_SUMMARY_SCRIPT")" dump_node_rules_$i
+  fi
+  # Docker may set these sysctls to the same values itself, so the check of the daemon's step
+  # reads the daemon's log, and the check of the values holds with or without --no-performance.
+  check_eq "node $i's ingress_sbox IPVS sysctls ($IPVS_SYSCTLS) are 0 1 1 (before the daemon: ${SYSCTLS_BEFORE[$i]})" \
+    "0 1 1" "$(ipvs_sysctls "$i")"
+  steps=$(nexec "$i" grep -c "Setting ingress_sbox namespace sysctl variables" /var/log/dird.log)
+  if [ "$NO_PERFORMANCE" = 1 ]; then
+    check_eq "with --no-performance, the daemon on node $i does not set the ingress_sbox sysctls" "0" "$steps"
+  else
+    check_eq "the daemon on node $i sets the ingress_sbox sysctls" "1" "$steps"
+  fi
+  if [ "${IS_APP[$i]}" = 1 ]; then
+    want=$(tables_want)
+    got=$(nexec "$i" sh -c "$TABLES_SCRIPT" _ http | sort -u | paste -sd' ' -)
+    check_eq "the policy rules of node $i's task select the tables of the load balancers ($([ "$INDEXED_IDS" = 1 ] && echo "--indexed-ids" || echo "ingress address last bytes"))" \
+      "$want" "$got" dump_node_rules_$i
+    if [ -n "$FILTER" ]; then
+      want=$(kind_configured other && echo "$want" || echo "")
+      got=$(nexec "$i" sh -c "$TABLES_SCRIPT" _ other | sort -u | paste -sd' ' -)
+      check_eq "the daemon $(kind_configured other && echo "configures" || echo "leaves unconfigured") node $i's task of the service other" \
+        "$want" "$got" dump_node_rules_$i
+    fi
+  fi
   if [ "${IS_APP[$i]}" = 1 ]; then
     check "the policy routes on node $i cap their MTU where the task's ingress MTU exceeds its default route's" \
       nexec "$i" sh -c "$ROUTE_CAP_CHECK" _ "$INGRESS_SUBNET"
   fi
 done
 
-# check_other_nodes LABEL: through each node that is not a load balancer, check what a request
-# gets: Docker's ingress mesh still serves it, masqueraded to the node's own ingress address,
-# because the daemon changes no rule of that node's ingress_sbox.
-check_other_nodes() {
-  [ -n "$OTHER_LIST" ] || return 0
-  check_addresses "$1, not a load balancer" entry $OTHER_LIST
-}
-
 log "Phase 3: with the daemon"
-check_addresses "with the daemon" client $LB_LIST
-check_other_nodes "with the daemon"
+check_traffic "with the daemon" dird $ALL_LIST
 check_mss "with the daemon" $LB_LIST
 log_other_mss "with the daemon"
 
@@ -898,8 +1112,7 @@ for i in $ALL_LIST; do
   check "the daemon's rules on node $i suit its roles, with its new task" \
     nexec "$i" bash -c "$DAEMON_RULES_CHECK" _ "$LB_NODES" "${IS_LB[$i]}" "${IS_APP[$i]}"
 done
-check_addresses "with the daemon, new tasks" client $LB_LIST
-check_other_nodes "with the daemon, new tasks"
+check_traffic "with the daemon, new tasks" dird $ALL_LIST
 
 log "Phase 5: large transfers"
 check_transfers "with the daemon" $LB_LIST
@@ -915,6 +1128,6 @@ for i in $ALL_LIST; do
     nexec "$i" bash -c "$DAEMON_RULES_ABSENT"
 done
 DAEMON_STATE=stopped
-check_addresses "after --uninstall" ingress $ALL_LIST
+check_traffic "after --uninstall" masq $ALL_LIST
 
 exit 0

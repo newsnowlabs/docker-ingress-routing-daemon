@@ -1,0 +1,5 @@
+#!/bin/sh
+# Answer one UDP datagram, for socat: report, in one line of key=value fields, the task's
+# metadata (see /www/lib/meta.sh) and the client address that the container sees.
+. /www/lib/meta.sh
+echo "$(meta) remote_addr=$SOCAT_PEERADDR"

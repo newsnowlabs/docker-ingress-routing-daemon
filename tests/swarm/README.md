@@ -36,6 +36,24 @@ tests/swarm/run --nodes 4 --lb-nodes 2 --no-app-on-lb
 
 On a node that is not a load-balancer node, the daemon adds no `ingress_sbox` rules. Docker's ingress mesh on that node still serves requests, but the service sees the node's own ingress address, not the client's address. The run checks this behaviour.
 
+### The daemon's options
+
+By default, the run starts the daemon with `--install --preexisting --iptables-wait-seconds 5` and the load-balancer nodes' ingress addresses. These options of `tests/swarm/run` add or replace options on the daemon's command line:
+
+- `--filter services` adds `--services http --tcp-ports 80 --udp-ports 5353`.
+- `--filter ports` adds `--tcp-ports 80`.
+- `--no-performance` adds `--no-performance`.
+- `--indexed-ids` adds `--indexed-ids`.
+- `--iptables-wait` replaces `--iptables-wait-seconds 5` with `--iptables-wait`.
+
+With `--filter`, the run also creates a second service, `other`, published on TCP port 8080. The daemon's options do not name this service or its port. Through each node, the service `other` sees the node's own ingress address. With `--filter services`, the daemon does not configure the containers of `other`. With `--filter ports`, it configures them.
+
+For example:
+
+```sh
+tests/swarm/run --nodes 4 --lb-nodes 2 --no-performance --indexed-ids
+```
+
 ### Path MTU, SYN cookies and iptables
 
 These options test how the daemon sets the MSS and the path MTU of the replies that a task sends:
@@ -58,18 +76,37 @@ With `--outside-mtu`, the client is a network namespace in the router container.
 The run builds three images: the node image, the service image and the client image. It keeps each image, tagged with a hash of its inputs, for later runs. Then the run:
 
 1. Starts a Docker network and the node VMs, and forms a swarm.
-2. Creates a global service, published on port 80 through the swarm's ingress. The service runs a task on each application node.
+2. Creates a global service, `http`, published through the swarm's ingress. The service runs a task on each application node. With `--filter`, the run also creates the service `other`.
 3. Starts a client container on the nodes' network. With `--outside-mtu`, the run starts the router and the client behind it.
-4. Sends requests from the client through each node, without the daemon. The service sees addresses in the ingress subnet. The requests reach every task.
-5. Starts the daemon on each node with `--preexisting`, and checks the daemon's rules. Only a load-balancer node has `ingress_sbox` rules. If a task's ingress MTU is more than its default route MTU, each policy route of the task must have the default route MTU.
-6. Sends requests through each node. Through a load-balancer node, the service sees the client's own address. Through any other node, the service sees the node's own ingress address. The requests reach every task. Through each load-balancer node, the SYN-ACK must advertise an MSS that fits the path of the task's replies. This MSS is the lower of the task's ingress MTU and its default route MTU, less 40 bytes.
+4. Sends requests from the client through each node, without the daemon, to each published port (see "Published ports"). The service sees addresses in the ingress subnet. The requests reach every task.
+5. Starts the daemon on each node with `--preexisting`, and checks the daemon's rules:
+   - Only a load-balancer node has `ingress_sbox` rules. These rules match only the ports that the daemon's options name, or all traffic if the options name no ports.
+   - The `ingress_sbox` IPVS sysctls are `conn_reuse_mode=0`, `expire_nodest_conn=1` and `expire_quiescent_template=1`. The daemon sets them, unless `--no-performance`. Docker can set the same values itself, so the run also reads the daemon's log for its sysctl step.
+   - Each task's policy rules select one routing table for each load-balancer node. The table's number is the last byte of the node's ingress address. With `--indexed-ids`, the numbers are 1 to the number of load-balancer nodes.
+   - If a task's ingress MTU is more than its default route MTU, each policy route of the task must have the default route MTU.
+6. Sends requests through each node, to each published port. Through a load-balancer node, the service sees the client's own address on each port that the daemon's options cover. On a port that the daemon's options do not cover, and through a node that is not a load-balancer node, the service sees the node's own ingress address. The requests reach every task. Through each load-balancer node, the SYN-ACK must advertise an MSS that fits the path of the task's replies. This MSS is the lower of the task's ingress MTU and its default route MTU, less 40 bytes.
 7. Recreates the service's tasks. The daemon configures each new task from its container start event.
 8. Sends a large upload and a large download through each load-balancer node. The server's record and the client's record of each transfer have separate checks. With `--syncookies`, the run checks that each task accepted connections with SYN cookies.
 9. Runs the daemon with `--uninstall` on each node. The service again sees addresses in the ingress subnet.
 
+## Published ports
+
+The run sends its requests to each of these published ports:
+
+| Port | Service | The task's server |
+|---|---|---|
+| TCP 80 | `http` | BusyBox `httpd` |
+| UDP 5353 | `http` | one `socat` for each IPv4 address of the container except loopback, bound to that address (target port 5000) |
+| UDP 5354 | `http` | one `socat` bound to the wildcard address (target port 5001) |
+| TCP 8080 | `other` | BusyBox `httpd` (target port 80), with `--filter` only |
+
+A UDP server bound to the wildcard address does not choose the source address of its replies. The kernel chooses the source address from the route to the client. The two UDP ports show the effect of this difference.
+
+The client sends each UDP request with `socat`, and waits 3 seconds for a reply. After three requests in a row fail, the run sends no more requests through that node to that port.
+
 ## Replies and transfers
 
-Each reply from the service gives the metadata of the task that answers, as `key=value` fields:
+Each reply from the service, on each port, gives the metadata of the task that answers, as `key=value` fields:
 
 - `hostname`, `task` and `node`: the task container's hostname, and the swarm task and node.
 - `remote_addr`: the client address that the task container sees.
