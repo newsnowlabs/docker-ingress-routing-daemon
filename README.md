@@ -178,6 +178,24 @@ As the IP TOS byte can store an 8-bit number, this model can in principle suppor
 
 As the implementation requires every container be installed with one policy routing rule and routing table per load-balancer node, there might possibly be some performance degradation as the number of such load-balancer nodes increases (although experience suggests this is unlikely to be noticeable with <= 16 load-balancer endpoint nodes on modern hardware).
 
+### UDP servers bound to the wildcard address
+
+If the daemon disables masquerading for a UDP port, the server in the service container must send each reply from the address that the request arrived on. Without `--tcp-ports` or `--udp-ports`, the daemon disables masquerading for all UDP ports. With them, it disables masquerading only for the ports of `--udp-ports`.
+
+A UDP server can send each reply from the address that the request arrived on in one of two ways:
+
+- It binds one socket to each address of the container.
+- It sets the source address of each reply in an `IP_PKTINFO` control message to `sendmsg()`. Many DNS servers do this.
+
+A UDP server that binds one socket to the wildcard address `0.0.0.0`, and does not use `IP_PKTINFO`, does not work through a load-balancer node. The service container receives each request with the client's IP address. The client receives no reply. The kernel selects the source address of each reply from the service container's route to the client. This route is the default route through `docker_gwbridge`, so the reply does not have the address of the service container's ingress network interface. The reply therefore does not match the request's connection, and the daemon's policy routing rules do not apply to it.
+
+TCP servers do not have this limitation. An accepted TCP connection always sends from the address that the connection arrived on.
+
+If a UDP server binds to the wildcard address, use one of these solutions:
+
+- Configure the server to bind to each address, or to use `IP_PKTINFO`.
+- Do not put the server's published UDP port in `--udp-ports`. Put each other port that needs the client's IP address in `--tcp-ports` or `--udp-ports`, as its protocol requires. Docker then masquerades the UDP port, and the server receives the load-balancer node's ingress network IP address instead of the client's IP address.
+
 ## Scope for native Docker integration
 
 I'm not familiar with the Docker codebase, but I can't see anything that `docker-ingress-routing-daemon` does that couldn't, in principle, be implemented by Docker natively, but I'll leave that for the Docker team to consider, or as an exercise for someone familiar with the Docker code.
