@@ -34,6 +34,8 @@
 #   --no-performance      run the daemon with --no-performance
 #   --indexed-ids         run the daemon with --indexed-ids
 #   --iptables-wait       run the daemon with --iptables-wait (default: --iptables-wait-seconds 5)
+#   --udp-wildcard        also check UDP 5354 through each load-balancer node on which the
+#                         daemon's options cover it (see below)
 #   --no-app-on-lb        run the service's tasks only on the nodes that are not load balancers
 #   --requests <n>        requests through each node in each check (default 12)
 #   --results <dir>       where to write the run's log, checks and failure dump
@@ -59,7 +61,10 @@
 #   UDP 5354   a UDP responder bound to the wildcard address (target port 5001);
 #   TCP 8080   with --filter only: the service other, which the daemon's options do not name.
 # Through a load-balancer node, the service sees the client's own address on each port that the
-# daemon's options cover, and the node's own ingress address on any other port.
+# daemon's options cover, and the node's own ingress address on any other port. The daemon does
+# not support a UDP server bound to the wildcard address on a port it covers (see README.md), so
+# the run checks UDP 5354 through a load-balancer node only where the options do not cover it,
+# unless --udp-wildcard.
 #
 # Exit status: 0 if every check passed; 1 if any failed; 2 on an error in the harness itself;
 # 77 if this host cannot run the test (no KVM or no RunCVM runtime).
@@ -86,6 +91,7 @@ FILTER=
 NO_PERFORMANCE=0
 INDEXED_IDS=0
 IPTABLES_WAIT=0
+UDP_WILDCARD=0
 REQUESTS=12
 RUNTIME=${RUNTIME:-runcvm}
 NODE_MEMORY=${NODE_MEMORY:-1g}
@@ -110,6 +116,7 @@ while [ $# -gt 0 ]; do
     --no-performance) NO_PERFORMANCE=1; shift ;;
     --indexed-ids) INDEXED_IDS=1; shift ;;
     --iptables-wait) IPTABLES_WAIT=1; shift ;;
+    --udp-wildcard) UDP_WILDCARD=1; shift ;;
     --requests) REQUESTS="$2"; shift 2 ;;
     --results) RESULTS="$2"; shift 2 ;;
     --keep) KEEP=1; shift ;;
@@ -432,7 +439,9 @@ check_traffic() {
     lbs='' others=''
     for i in "$@"; do if [ "${IS_LB[$i]}" = 1 ]; then lbs+=" $i"; else others+=" $i"; fi; done
     if [ -n "$lbs" ]; then
-      if kind_covered "$kind"; then
+      if kind_covered "$kind" && [ "$kind" = udp-any ] && [ "$UDP_WILDCARD" != 1 ]; then
+        log "$label ($(kind_label "$kind")): through nodes$lbs, not checked: the daemon does not support a UDP server bound to the wildcard address on a port it covers (README.md, \"UDP servers bound to the wildcard address\")"
+      elif kind_covered "$kind"; then
         check_addresses "$label" "$kind" client $lbs
       else
         check_addresses "$label, a port the daemon's options do not cover" "$kind" entry $lbs

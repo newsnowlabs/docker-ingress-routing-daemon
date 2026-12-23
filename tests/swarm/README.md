@@ -100,7 +100,7 @@ The run sends its requests to each of these published ports:
 | UDP 5354 | `http` | one `socat` bound to the wildcard address (target port 5001) |
 | TCP 8080 | `other` | BusyBox `httpd` (target port 80), with `--filter` only |
 
-A UDP server bound to the wildcard address does not choose the source address of its replies. The kernel chooses the source address from the route to the client. The two UDP ports show the effect of this difference.
+A UDP server bound to the wildcard address does not choose the source address of its replies. The kernel chooses the source address from the route to the client. The daemon does not support such a server on a port that the daemon's options cover: see "UDP servers bound to the wildcard address" in the repository's `README.md`. Thus, through a load-balancer node, the run checks UDP 5354 only where the daemon's options do not cover it, and logs that it does not check it elsewhere. Add `--udp-wildcard` to check UDP 5354 through every load-balancer node.
 
 The client sends each UDP request with `socat`, and waits 3 seconds for a reply. After three requests in a row fail, the run sends no more requests through that node to that port.
 
